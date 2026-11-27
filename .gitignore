@@ -1,0 +1,25 @@
+# OS generated files
+.DS_Store
+._*
+.Trash-*/
+.nfs*
+Thumbs.db
+
+# Editor swap and backup files
+*.swp
+*.swo
+*~
+
+# Local worktrees and agent coordination ledger
+/.worktrees/
+/.agent-coordination/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Rust build artifacts (keep Cargo.lock tracked for binary reproducibility)
+/target/
+/dist/

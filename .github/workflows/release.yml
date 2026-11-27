@@ -1,0 +1,310 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.xz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.xz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.xz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.xz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    steps:
+      - name: Enable Windows longpaths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned toolchain and target
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.xz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG_DIR="coord-v${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG_DIR}/completions" "dist/${PKG_DIR}/skills"
+          cp "target/${{ matrix.target }}/release/coord" "dist/${PKG_DIR}/coord"
+          cp -R skills/coord "dist/${PKG_DIR}/skills/coord"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" || "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" || "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            "dist/${PKG_DIR}/coord" completions bash > "dist/${PKG_DIR}/completions/coord.bash"
+            "dist/${PKG_DIR}/coord" completions zsh > "dist/${PKG_DIR}/completions/_coord"
+            "dist/${PKG_DIR}/coord" completions fish > "dist/${PKG_DIR}/completions/coord.fish"
+            "dist/${PKG_DIR}/coord" completions powershell > "dist/${PKG_DIR}/completions/_coord.ps1"
+          fi
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            cp "dist/${PKG_DIR}/completions/coord.bash" dist/coord.bash
+            cp "dist/${PKG_DIR}/completions/_coord" dist/_coord
+            cp "dist/${PKG_DIR}/completions/coord.fish" dist/coord.fish
+            cp "dist/${PKG_DIR}/completions/_coord.ps1" dist/_coord.ps1
+          fi
+          tar -C dist -cJf "dist/${PKG_DIR}.tar.xz" "${PKG_DIR}"
+          rm -rf "dist/${PKG_DIR}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $PkgDir = "coord-v$Version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$PkgDir/completions", "dist/$PkgDir/skills" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/coord.exe" "dist/$PkgDir/coord.exe"
+          Copy-Item -Recurse "skills/coord" "dist/$PkgDir/skills/coord"
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" "dist/$PkgDir/"
+          if ("${{ matrix.target }}" -eq "x86_64-pc-windows-msvc") {
+            & "dist/$PkgDir/coord.exe" completions powershell | Set-Content -Encoding UTF8 "dist/$PkgDir/completions/_coord.ps1"
+          }
+          Compress-Archive -Path "dist/$PkgDir" -DestinationPath "dist/$PkgDir.zip"
+          Remove-Item -Recurse -Force "dist/$PkgDir"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          if-no-files-found: error
+          name: archive-${{ matrix.target }}
+          path: |
+            dist/*.tar.xz
+            dist/*.zip
+            dist/coord.bash
+            dist/_coord
+            dist/coord.fish
+            dist/_coord.ps1
+
+  release:
+    name: GitHub Release & Packslip
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum coord-v* > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --target "${GITHUB_SHA}" ${PRERELEASE_FLAG} --generate-notes --title "${GITHUB_REF_NAME}"
+          fi
+
+      - name: Create and upload signed Packslip bundle
+        uses: jdx/packslip@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          artifacts: dist/coord-v*.tar.xz dist/coord-v*.zip
+          bin: coord
+          resources: |
+            skill/coord=repo:skills/coord
+            completion/bash=asset:dist/coord.bash
+            completion/zsh=asset:dist/_coord
+            completion/fish=asset:dist/coord.fish
+            completion/powershell=asset:dist/_coord.ps1
+          token: ${{ github.token }}
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check crates.io token
+        id: check_token
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -n "$TOKEN" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.check_token.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        if: steps.check_token.outputs.ready == 'true'
+        run: rustup show active-toolchain
+
+      - name: Publish agent-coord to crates.io
+        if: steps.check_token.outputs.ready == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: homebrew-tap-coord
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check deploy key
+        id: check_key
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [[ -n "$DEPLOY_KEY" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "HOMEBREW_TAP_DEPLOY_KEY is not configured; skipping Homebrew tap update."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        if: steps.check_key.outputs.ready == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/checkout@v7
+        if: steps.check_key.outputs.ready == 'true'
+        with:
+          repository: StudentWeis/homebrew-tap
+          path: homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+      - name: Generate and push Formula/coord.rb
+        if: steps.check_key.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          sha_for() {
+            sha256sum "dist/coord-v${VERSION}-$1.tar.xz" | awk '{print $1}'
+          }
+          SHA_MAC_ARM="$(sha_for aarch64-apple-darwin)"
+          SHA_MAC_X64="$(sha_for x86_64-apple-darwin)"
+          SHA_LIN_ARM="$(sha_for aarch64-unknown-linux-gnu)"
+          SHA_LIN_X64="$(sha_for x86_64-unknown-linux-gnu)"
+
+          mkdir -p homebrew-tap/Formula
+          cat > homebrew-tap/Formula/coord.rb <<EOF
+          class Coord < Formula
+            desc "Advisory coordination ledger, Git worktree integrator, and TUI dashboard for coding agents"
+            homepage "https://github.com/StudentWeis/coord"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/StudentWeis/coord/releases/download/v${VERSION}/coord-v${VERSION}-aarch64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/StudentWeis/coord/releases/download/v${VERSION}/coord-v${VERSION}-x86_64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/StudentWeis/coord/releases/download/v${VERSION}/coord-v${VERSION}-aarch64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/StudentWeis/coord/releases/download/v${VERSION}/coord-v${VERSION}-x86_64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "coord"
+              bash_completion.install "completions/coord.bash" => "coord" if File.exist?("completions/coord.bash")
+              zsh_completion.install "completions/_coord" if File.exist?("completions/_coord")
+              fish_completion.install "completions/coord.fish" if File.exist?("completions/coord.fish")
+              pkgshare.install "skills/coord"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/coord --version")
+            end
+          end
+          EOF
+
+          cd homebrew-tap
+          ruby -c Formula/coord.rb
+          if git diff --quiet -- Formula/coord.rb; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/coord.rb
+          git commit -m "chore(formula): update coord to v${VERSION}"
+          git push origin HEAD:main

@@ -1,0 +1,138 @@
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn init_repo(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    fs::write(path.join("file.txt"), "hello\n").unwrap();
+    Command::new("git")
+        .current_dir(path)
+        .args(["add", "."])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .current_dir(path)
+        .args(["commit", "-m", "init"])
+        .output()
+        .unwrap();
+}
+
+#[test]
+fn global_discovery_disambiguates_duplicate_names_and_runs_outside_git() {
+    let tmp = TempDir::new().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+    let home = root.join("home");
+    let scan = root.join("scan");
+    let non_git_cwd = root.join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&non_git_cwd).unwrap();
+
+    let repo_a = scan.join("team-a").join("service");
+    let repo_b = scan.join("team-b").join("service");
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+
+    let run = |cwd: &Path, args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_coord"))
+            .current_dir(cwd)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("COORD_CONFIG", home.join("config.toml"))
+            .env("COORD_REGISTRY", home.join("registry.json"))
+            .env("COORD_SCAN_ROOTS", &scan)
+            .env("COORD_TZ", "+00:00")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "coord {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Start a session in repo_a (auto-registers repo_a) and initialize repo_b via start+finish.
+    run(
+        &repo_a,
+        &[
+            "start",
+            "--session-id",
+            "sa-1",
+            "--task",
+            "Work in team A",
+            "--scope",
+            "src",
+            "--json",
+        ],
+    );
+    run(
+        &repo_b,
+        &[
+            "start",
+            "--session-id",
+            "sb-1",
+            "--task",
+            "Work in team B",
+            "--scope",
+            "docs",
+            "--json",
+        ],
+    );
+    run(
+        &repo_b,
+        &[
+            "finish",
+            "--id",
+            "sb-1",
+            "--result",
+            "completed",
+            "--summary",
+            "Done B",
+            "--json",
+        ],
+    );
+
+    // Run `coord list --all --history --json` from outside any Git repository!
+    let global = run(&non_git_cwd, &["list", "--all", "--history", "--json"]);
+    let projects: Vec<String> = global["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(projects.contains(&"team-a/service".to_string()));
+    assert!(projects.contains(&"team-b/service".to_string()));
+    assert_eq!(global["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(global["sessions"][0]["project"], "team-a/service");
+    assert_eq!(global["history_total"], 1);
+    assert_eq!(global["history"][0]["project"], "team-b/service");
+
+    // Pin, unpin, and prune missing project entries.
+    let pinned = run(
+        &non_git_cwd,
+        &["projects", "pin", &repo_a.to_string_lossy(), "--json"],
+    );
+    assert_eq!(pinned["project"]["pinned"], true);
+
+    fs::remove_dir_all(&repo_b).unwrap();
+    let pruned = run(&non_git_cwd, &["projects", "prune", "--json"]);
+    let pruned_list = pruned["pruned"].as_array().unwrap();
+    assert_eq!(pruned_list.len(), 1);
+    assert!(repo_a.exists());
+}
