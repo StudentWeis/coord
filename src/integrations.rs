@@ -309,6 +309,12 @@ pub fn find_rex_binary() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(explicit));
     }
+    if let Some(dir) = non_empty_env("REX_BIN_DIR") {
+        let candidate = Path::new(&dir).join(if cfg!(windows) { "rex.exe" } else { "rex" });
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     which_binary("rex")
 }
 
@@ -409,13 +415,6 @@ pub fn open_in_terminal(
                 a.extend(cmd_argv.iter().cloned());
                 (bin, a)
             } else {
-                let shell = non_empty_env("SHELL").unwrap_or_else(|| {
-                    if cfg!(windows) {
-                        "powershell.exe".to_string()
-                    } else {
-                        "/bin/sh".to_string()
-                    }
-                });
                 (
                     bin,
                     vec![
@@ -424,9 +423,6 @@ pub fn open_in_terminal(
                         worktree.to_string(),
                         "--label".to_string(),
                         label.to_string(),
-                        "--shell=none".to_string(),
-                        "--".to_string(),
-                        shell,
                     ],
                 )
             }
@@ -480,6 +476,7 @@ pub fn open_in_terminal(
 
     let output = Command::new(&program)
         .args(&args)
+        .env_remove(crate::osc7577::OSC7577_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -504,6 +501,7 @@ pub fn open_in_terminal(
 fn try_run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = Command::new(program)
         .args(args)
+        .env_remove(crate::osc7577::OSC7577_TOKEN_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -519,13 +517,11 @@ fn try_run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-pub fn copy_text(text: &str) -> std::result::Result<(), String> {
+pub fn copy_text_local(text: &str) -> bool {
     if cfg!(target_os = "macos") {
-        if try_run_clipboard_cmd("pbcopy", &[], text) {
-            return Ok(());
-        }
+        try_run_clipboard_cmd("pbcopy", &[], text)
     } else if cfg!(windows) {
-        if try_run_clipboard_cmd(
+        try_run_clipboard_cmd(
             "powershell.exe",
             &[
                 "-NoProfile",
@@ -535,38 +531,46 @@ pub fn copy_text(text: &str) -> std::result::Result<(), String> {
             ],
             text,
         ) || try_run_clipboard_cmd("clip.exe", &[], text)
-        {
-            return Ok(());
-        }
     } else {
         if non_empty_env("WAYLAND_DISPLAY").is_some()
             && which_binary("wl-copy").is_some()
             && try_run_clipboard_cmd("wl-copy", &[], text)
         {
-            return Ok(());
+            return true;
         }
         if non_empty_env("DISPLAY").is_some() {
             if which_binary("xclip").is_some()
                 && try_run_clipboard_cmd("xclip", &["-selection", "clipboard"], text)
             {
-                return Ok(());
+                return true;
             }
             if which_binary("xsel").is_some()
                 && try_run_clipboard_cmd("xsel", &["--clipboard", "--input"], text)
             {
-                return Ok(());
+                return true;
             }
         }
+        false
+    }
+}
+
+pub fn format_osc52_sequence(text: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    if non_empty_env("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    }
+}
+
+pub fn copy_text(text: &str) -> std::result::Result<(), String> {
+    if copy_text_local(text) {
+        return Ok(());
     }
 
     // OSC 52 fallback for remote SSH / headless terminals.
     if std::io::stdout().is_terminal() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        let sequence = if non_empty_env("TMUX").is_some() {
-            format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
-        } else {
-            format!("\x1b]52;c;{encoded}\x07")
-        };
+        let sequence = format_osc52_sequence(text);
         let mut stdout = std::io::stdout().lock();
         if stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok() {
             return Ok(());

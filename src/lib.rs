@@ -5,6 +5,7 @@ pub mod format;
 pub mod git;
 pub mod integrations;
 pub mod model;
+pub mod osc7577;
 pub mod path_util;
 pub mod registry;
 pub mod skill;

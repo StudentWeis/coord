@@ -47,4 +47,4 @@ coord start --task "Resume feature" --scope src/feature --scope tests/feature --
 
 ## Worktree Reclamation
 
-Successful integration intentionally leaves the `coord/<ID>` branch and `coord-worktrees/<ID>` directory in place for post-merge verification and auditability. To reclaim disk space later, run `coord worktrees --json` and execute the returned non-forced `git worktree remove` and `git branch -d` commands only for `reclaimable` entries from outside the worktree being removed. Never use `--force` or `-D` without explicit user review.
+Successful integration intentionally leaves the `coord/<ID>` branch and `coord-worktrees/<ID>` directory in place for post-merge verification and auditability. To reclaim disk space later, inspect leftover worktrees via `coord worktrees --json` (preview with `coord worktrees prune --dry-run --json`) and run `coord worktrees prune [--all] --json` (or press `w` then `x`/`X` in `coord dashboard`), which runs non-forced `git worktree remove` and `git branch -d` strictly on `reclaimable` entries from outside the worktree being removed. Never use `--force` or `-D` without explicit user review.

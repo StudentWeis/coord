@@ -10,7 +10,8 @@ pub struct ScopeOverlap {
 }
 
 pub fn normalize_scope(raw_scope: &str) -> Result<String> {
-    let candidate = raw_scope.trim();
+    let normalized_input: String = raw_scope.trim().nfc().collect();
+    let candidate = normalized_input.as_str();
     if candidate.is_empty() {
         return Err(CoordinationError::new("scope cannot be empty"));
     }

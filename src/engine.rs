@@ -338,7 +338,7 @@ fn resume_workspace(
     store: &StateStore,
 ) -> Result<()> {
     let previous_id = validate_session_id(previous_id)?;
-    if store.active_path(previous_id)?.exists() {
+    if store.has_active(previous_id)? {
         return Err(CoordinationError::new(
             "resume requires an archived session; active leases cannot be taken over",
         ));
@@ -897,7 +897,7 @@ pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Re
     }
 
     store.with_lock(true, || {
-        if store.active_path(&session_id)?.exists() {
+        if store.has_active(&session_id)? {
             let mut existing = store.load_one(&session_id)?;
             let is_matching_retry = params.worktree_mode == "new"
                 && existing.workspace.as_ref().is_some_and(|ws| {
@@ -1301,6 +1301,7 @@ pub struct ListOptions {
     pub grep_filter: Option<String>,
     pub repo: Option<PathBuf>,
     pub include_worktrees: bool,
+    pub scan_all_corrupt: bool,
 }
 
 pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
@@ -1365,7 +1366,15 @@ pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
     });
 
     if let Some(limit) = opts.history_limit {
-        let (mut history, corrupt_history) = store.load_history()?;
+        let has_filters = opts.result_filter.is_some()
+            || opts.agent_filter.is_some()
+            || opts.grep_filter.is_some();
+        let (mut history, history_total, corrupt_history) =
+            if has_filters || opts.scan_all_corrupt || limit == 0 {
+                store.load_history_limited(None, true)?
+            } else {
+                store.load_history_limited(Some(limit), false)?
+            };
         let mut dedup_hist_corrupt: BTreeMap<String, CorruptEntry> = BTreeMap::new();
         for item in corrupt_history.into_iter().chain(linked_history) {
             dedup_hist_corrupt.insert(item.file.clone(), item);
@@ -1377,10 +1386,6 @@ pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
             (tb, &b.session_id).cmp(&(ta, &a.session_id))
         });
 
-        let history_total = history.len();
-        let has_filters = opts.result_filter.is_some()
-            || opts.agent_filter.is_some()
-            || opts.grep_filter.is_some();
         if has_filters {
             history.retain(|item| {
                 matches_history_filters(

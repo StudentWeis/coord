@@ -353,3 +353,134 @@ resume_argv = ["aider", "--restore"]
         "Set-Location -LiteralPath 'C:\\Users\\dev''s repo' ; aider --restore chat-42"
     );
 }
+
+#[test]
+fn unicode_nfc_scope_conflict_and_bounded_multiday_history_loading() {
+    let env = TestEnv::new();
+
+    // NFD vs NFC normalization must canonicalize to identical scope prefixes and detect overlap.
+    let s_nfd = env.run_ok(&[
+        "start",
+        "--session-id",
+        "u1",
+        "--task",
+        "Edit cafe docs (NFD)",
+        "--scope",
+        "docs/cafe\u{0301}",
+        "--json",
+    ]);
+    assert_eq!(
+        s_nfd["record"]["write_scopes"],
+        serde_json::json!(["docs/caf\u{00e9}"])
+    );
+
+    let s_nfc = env.run_ok(&[
+        "start",
+        "--session-id",
+        "u2",
+        "--task",
+        "Edit cafe guide (NFC)",
+        "--scope",
+        "docs/caf\u{00e9}/guide.md",
+        "--json",
+    ]);
+    assert_eq!(s_nfc["record"]["status"], "blocked");
+    assert_eq!(s_nfc["record"]["blocked_by"], serde_json::json!(["u1"]));
+
+    env.run_ok(&[
+        "finish",
+        "--id",
+        "u2",
+        "--result",
+        "abandoned",
+        "--summary",
+        " yielded",
+        "--json",
+    ]);
+    env.run_ok(&[
+        "finish",
+        "--id",
+        "u1",
+        "--result",
+        "completed",
+        "--summary",
+        "done",
+        "--json",
+    ]);
+
+    // Seed an older day directory and an even older corrupt history file to test reverse-date bounded reads.
+    let history_root = env.repo.join(".agent-coordination/history");
+    let day_mid = history_root.join("2020-01-02");
+    let day_old = history_root.join("2020-01-01");
+    fs::create_dir_all(&day_mid).unwrap();
+    fs::create_dir_all(&day_old).unwrap();
+
+    // Copy u1's valid history JSON as a template for `h-old` in 2020-01-02.
+    let latest_list = env.run_ok(&["history", "-n", "1", "--json"]);
+    let mut old_rec = latest_list["history"][0].clone();
+    old_rec["session_id"] = serde_json::json!("h-old");
+    old_rec["started_at"] = serde_json::json!("2020-01-02T01:00:00+00:00");
+    old_rec["updated_at"] = serde_json::json!("2020-01-02T01:05:00+00:00");
+    old_rec["heartbeat_at"] = serde_json::json!("2020-01-02T01:05:00+00:00");
+    old_rec["finished_at"] = serde_json::json!("2020-01-02T01:10:00+00:00");
+    fs::write(
+        day_mid.join("h-old.json"),
+        serde_json::to_string_pretty(&old_rec).unwrap(),
+    )
+    .unwrap();
+    fs::write(day_old.join("bad-old.json"), "{not json").unwrap();
+
+    // Bounded history read (limit=1, without --show-corrupt) stops parsing after newest day dir
+    // while still counting remaining .json files across older day dirs.
+    let bounded = env.run_ok(&["list", "--history-limit", "1", "--json"]);
+    assert_eq!(bounded["history"].as_array().unwrap().len(), 1);
+    let newest_id = bounded["history"][0]["session_id"].as_str().unwrap();
+    assert!(
+        matches!(newest_id, "u1" | "u2"),
+        "expected newest session from today's dir, got {newest_id}"
+    );
+    assert_eq!(bounded["history_total"], 4);
+    assert_eq!(bounded["corrupt"].as_array().unwrap().len(), 0);
+
+    // Passing --show-corrupt scans all history dirs so older corrupt archives are surfaced.
+    let full_corrupt = env.run_ok(&["list", "--history-limit", "1", "--show-corrupt", "--json"]);
+    assert_eq!(full_corrupt["corrupt"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        full_corrupt["corrupt"][0]["file"],
+        "2020-01-01/bad-old.json"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_denied_ledger_fails_closed_instead_of_returning_empty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "start",
+        "--session-id",
+        "perm-1",
+        "--task",
+        "Active lease",
+        "--scope",
+        "src",
+        "--json",
+    ]);
+
+    let active_dir = env.repo.join(".agent-coordination/active");
+    fs::set_permissions(&active_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Skip assertion if running as root where mode 000 remains readable.
+    if fs::read_dir(&active_dir).is_err() {
+        let err = env.run_err(&["list", "--json"]);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot read active ledger")
+        );
+    }
+
+    fs::set_permissions(&active_dir, fs::Permissions::from_mode(0o755)).unwrap();
+}

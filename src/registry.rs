@@ -1,6 +1,6 @@
 use crate::engine::{ListOptions, list_command};
 use crate::error::{CoordinationError, Result};
-use crate::git::{find_repo, git_output, is_ancestor, resolve_state_dir};
+use crate::git::{find_repo, git_output, git_run, is_ancestor, resolve_state_dir};
 use crate::integrations::{
     AgentProfileConfig, TerminalConfig, format_cleanup_command, format_inspect_command,
 };
@@ -127,6 +127,41 @@ pub struct ProjectSnapshot {
     pub residual_worktrees: Vec<ResidualWorktree>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReclaimedWorktree {
+    pub session_id: String,
+    pub project: String,
+    pub worktree: String,
+    pub branch: String,
+    pub branch_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedWorktree {
+    pub session_id: String,
+    pub project: String,
+    pub worktree: String,
+    pub branch: String,
+    pub status: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreePruneError {
+    pub session_id: String,
+    pub project: String,
+    pub worktree: String,
+    pub error: String,
+}
+
+fn path_exists_io(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn registry_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("COORD_REGISTRY")
         && !explicit.is_empty()
@@ -205,11 +240,11 @@ pub fn load_config() -> (CoordConfig, Option<String>) {
         config_path: path.clone(),
     };
 
-    if !path.exists() {
-        return (config, None);
-    }
     let raw_text = match fs::read_to_string(&path) {
         Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (config, None);
+        }
         Err(err) => {
             return (
                 config,
@@ -412,14 +447,21 @@ pub fn load_registry(path: Option<&Path>) -> (Vec<RegistryEntry>, Option<String>
             &owned
         }
     };
-    if !target.exists() {
-        return (Vec::new(), None);
-    }
-    match fs::read_to_string(target)
+    let raw = match fs::read_to_string(target) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(err) => {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "cannot read global project registry ({}): {err}",
+                    target.display()
+                )),
+            );
+        }
+    };
+    match serde_json::from_str::<Value>(&raw)
         .map_err(|e| CoordinationError::new(e.to_string()))
-        .and_then(|raw| {
-            serde_json::from_str::<Value>(&raw).map_err(|e| CoordinationError::new(e.to_string()))
-        })
         .and_then(validate_registry_payload)
     {
         Ok(entries) => (entries, None),
@@ -435,15 +477,16 @@ pub fn load_registry(path: Option<&Path>) -> (Vec<RegistryEntry>, Option<String>
 }
 
 fn load_registry_strict(target: &Path) -> Result<Vec<RegistryEntry>> {
-    if !target.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(target).map_err(|e| {
-        CoordinationError::new(format!(
-            "cannot read project registry {}: {e}",
-            target.display()
-        ))
-    })?;
+    let raw = match fs::read_to_string(target) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CoordinationError::new(format!(
+                "cannot read project registry {}: {e}",
+                target.display()
+            )));
+        }
+    };
     let payload: Value = serde_json::from_str(&raw).map_err(|e| {
         CoordinationError::new(format!(
             "cannot read project registry {}: {e}",
@@ -737,8 +780,9 @@ pub fn prune_projects(include_pinned: bool) -> Result<Value> {
         let mut kept = Vec::new();
         let mut pruned = Vec::new();
         for item in entries {
-            let exists = Path::new(&item.repo_root).exists() || Path::new(&item.state_dir).exists();
-            if !exists && (include_pinned || !item.pinned) {
+            let repo_missing = matches!(path_exists_io(Path::new(&item.repo_root)), Ok(false));
+            let state_missing = matches!(path_exists_io(Path::new(&item.state_dir)), Ok(false));
+            if repo_missing && state_missing && (include_pinned || !item.pinned) {
                 pruned.push(item);
             } else {
                 kept.push(item);
@@ -889,7 +933,9 @@ pub fn discover_projects(
         let resolved_state = resolve_clean_or_lexical(&state_dir);
         let resolved_repo = resolve_clean_or_lexical(&repo_root);
         let key = resolved_state.to_string_lossy().into_owned();
-        let exists = resolved_repo.exists() || resolved_state.exists();
+        // Treat permission-blocked paths as present rather than missing so per-project errors surface.
+        let exists = !matches!(path_exists_io(&resolved_repo), Ok(false))
+            || !matches!(path_exists_io(&resolved_state), Ok(false));
         if let Some(existing) = merged.get_mut(&key) {
             existing.sources.insert(source.to_string());
             existing.pinned = existing.pinned || pinned;
@@ -1265,6 +1311,26 @@ pub fn list_project_snapshot(
     grep_filter: Option<&str>,
     include_worktrees: bool,
 ) -> ProjectSnapshot {
+    list_project_snapshot_opts(
+        project,
+        history_limit,
+        result_filter,
+        agent_filter,
+        grep_filter,
+        include_worktrees,
+        false,
+    )
+}
+
+pub fn list_project_snapshot_opts(
+    project: &Project,
+    history_limit: Option<usize>,
+    result_filter: Option<&str>,
+    agent_filter: Option<&str>,
+    grep_filter: Option<&str>,
+    include_worktrees: bool,
+    scan_all_corrupt: bool,
+) -> ProjectSnapshot {
     let mut summary = ProjectSummary {
         name: project.name.clone(),
         repo_root: project.repo_root.to_string_lossy().into_owned(),
@@ -1323,6 +1389,7 @@ pub fn list_project_snapshot(
             grep_filter: grep_filter.map(ToOwned::to_owned),
             repo: None,
             include_worktrees: false,
+            scan_all_corrupt,
         },
     ) {
         Ok(v) => v,
@@ -1436,6 +1503,263 @@ pub fn list_project_snapshot(
     }
 }
 
+pub fn collect_project_snapshots(
+    projects: &[Project],
+    history_limit: Option<usize>,
+    result_filter: Option<&str>,
+    agent_filter: Option<&str>,
+    grep_filter: Option<&str>,
+    include_worktrees: bool,
+    scan_all_corrupt: bool,
+) -> Vec<ProjectSnapshot> {
+    if projects.len() <= 1 {
+        return projects
+            .iter()
+            .map(|p| {
+                list_project_snapshot_opts(
+                    p,
+                    history_limit,
+                    result_filter,
+                    agent_filter,
+                    grep_filter,
+                    include_worktrees,
+                    scan_all_corrupt,
+                )
+            })
+            .collect();
+    }
+    let workers = projects.len().min(4);
+    let chunk_size = projects.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = projects
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| {
+                            list_project_snapshot_opts(
+                                p,
+                                history_limit,
+                                result_filter,
+                                agent_filter,
+                                grep_filter,
+                                include_worktrees,
+                                scan_all_corrupt,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(projects.len());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                out.extend(part);
+            }
+        }
+        out
+    })
+}
+
+pub fn execute_reclaim_worktree(
+    wt: &ResidualWorktree,
+    dry_run: bool,
+    cwd: Option<&Path>,
+) -> std::result::Result<(Option<ReclaimedWorktree>, Option<SkippedWorktree>), WorktreePruneError> {
+    if wt.status != "reclaimable" {
+        return Ok((
+            None,
+            Some(SkippedWorktree {
+                session_id: wt.session_id.clone(),
+                project: wt.project.clone(),
+                worktree: wt.worktree.clone(),
+                branch: wt.branch.clone(),
+                status: wt.status.clone(),
+                reason: wt.status_label.clone(),
+            }),
+        ));
+    }
+
+    let wt_path =
+        canonicalize_clean(Path::new(&wt.worktree)).unwrap_or_else(|_| PathBuf::from(&wt.worktree));
+    if cwd.is_some_and(|c| c.starts_with(&wt_path)) {
+        return Ok((
+            None,
+            Some(SkippedWorktree {
+                session_id: wt.session_id.clone(),
+                project: wt.project.clone(),
+                worktree: wt.worktree.clone(),
+                branch: wt.branch.clone(),
+                status: wt.status.clone(),
+                reason: "current working directory is inside worktree".to_string(),
+            }),
+        ));
+    }
+
+    let target_repo = Path::new(&wt.target_worktree);
+    let branch_exists = !git_output(
+        target_repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", wt.branch),
+        ],
+    )
+    .is_empty();
+
+    if dry_run {
+        return Ok((
+            Some(ReclaimedWorktree {
+                session_id: wt.session_id.clone(),
+                project: wt.project.clone(),
+                worktree: wt.worktree.clone(),
+                branch: wt.branch.clone(),
+                branch_deleted: branch_exists,
+            }),
+            None,
+        ));
+    }
+
+    if let Err(err) = git_run(target_repo, &["worktree", "remove", &wt.worktree], None) {
+        return Err(WorktreePruneError {
+            session_id: wt.session_id.clone(),
+            project: wt.project.clone(),
+            worktree: wt.worktree.clone(),
+            error: err.message,
+        });
+    }
+    let branch_deleted = if branch_exists {
+        git_run(target_repo, &["branch", "-d", &wt.branch], None).is_ok()
+    } else {
+        false
+    };
+    Ok((
+        Some(ReclaimedWorktree {
+            session_id: wt.session_id.clone(),
+            project: wt.project.clone(),
+            worktree: wt.worktree.clone(),
+            branch: wt.branch.clone(),
+            branch_deleted,
+        }),
+        None,
+    ))
+}
+
+pub fn prune_residual_list(
+    residuals: &[ResidualWorktree],
+    dry_run: bool,
+) -> (
+    Vec<ReclaimedWorktree>,
+    Vec<SkippedWorktree>,
+    Vec<WorktreePruneError>,
+) {
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|d| canonicalize_clean(&d).unwrap_or(d));
+    let mut reclaimed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+    for wt in residuals {
+        match execute_reclaim_worktree(wt, dry_run, cwd.as_deref()) {
+            Ok((Some(rec), _)) => reclaimed.push(rec),
+            Ok((None, Some(skip))) => skipped.push(skip),
+            Ok((None, None)) => {}
+            Err(err) => errors.push(err),
+        }
+    }
+    (reclaimed, skipped, errors)
+}
+
+pub fn reclaim_worktrees_locked(
+    residuals: &[ResidualWorktree],
+    dry_run: bool,
+) -> (
+    Vec<ReclaimedWorktree>,
+    Vec<SkippedWorktree>,
+    Vec<WorktreePruneError>,
+) {
+    if dry_run || !residuals.iter().any(|w| w.status == "reclaimable") {
+        return prune_residual_list(residuals, dry_run);
+    }
+
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|d| canonicalize_clean(&d).unwrap_or(d));
+    let mut groups: BTreeMap<String, Vec<&ResidualWorktree>> = BTreeMap::new();
+    for wt in residuals {
+        groups.entry(wt.state_dir.clone()).or_default().push(wt);
+    }
+
+    let mut reclaimed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for (state_dir, items) in groups {
+        let mut run_group = |active_worktrees: &BTreeSet<String>| {
+            for wt in &items {
+                let wt_clean = canonicalize_clean(Path::new(&wt.worktree))
+                    .unwrap_or_else(|_| PathBuf::from(&wt.worktree))
+                    .to_string_lossy()
+                    .into_owned();
+                if active_worktrees.contains(&wt_clean) || active_worktrees.contains(&wt.worktree) {
+                    skipped.push(SkippedWorktree {
+                        session_id: wt.session_id.clone(),
+                        project: wt.project.clone(),
+                        worktree: wt.worktree.clone(),
+                        branch: wt.branch.clone(),
+                        status: "active".to_string(),
+                        reason: "adopted by an active session".to_string(),
+                    });
+                    continue;
+                }
+                match execute_reclaim_worktree(wt, false, cwd.as_deref()) {
+                    Ok((Some(rec), _)) => reclaimed.push(rec),
+                    Ok((None, Some(skip))) => skipped.push(skip),
+                    Ok((None, None)) => {}
+                    Err(err) => errors.push(err),
+                }
+            }
+        };
+
+        let sd_path = Path::new(&state_dir);
+        if !state_dir.is_empty() && sd_path.is_dir() {
+            match StateStore::new(sd_path.to_path_buf(), false).and_then(|store| {
+                store.with_lock(false, || {
+                    let (active, _) = store.load_active(None)?;
+                    let active_wts: BTreeSet<String> = active
+                        .into_iter()
+                        .map(|r| {
+                            canonicalize_clean(Path::new(&r.worktree))
+                                .unwrap_or_else(|_| PathBuf::from(&r.worktree))
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect();
+                    run_group(&active_wts);
+                    Ok(())
+                })
+            }) {
+                Ok(()) => {}
+                Err(err) => {
+                    for wt in items {
+                        errors.push(WorktreePruneError {
+                            session_id: wt.session_id.clone(),
+                            project: wt.project.clone(),
+                            worktree: wt.worktree.clone(),
+                            error: err.message.clone(),
+                        });
+                    }
+                }
+            }
+        } else {
+            run_group(&BTreeSet::new());
+        }
+    }
+
+    (reclaimed, skipped, errors)
+}
+
 pub fn list_all_command(
     projects: &[Project],
     history_limit: Option<usize>,
@@ -1443,6 +1767,29 @@ pub fn list_all_command(
     agent_filter: Option<&str>,
     grep_filter: Option<&str>,
     include_worktrees: bool,
+    warnings: &[String],
+) -> Result<Value> {
+    list_all_command_opts(
+        projects,
+        history_limit,
+        result_filter,
+        agent_filter,
+        grep_filter,
+        include_worktrees,
+        false,
+        warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn list_all_command_opts(
+    projects: &[Project],
+    history_limit: Option<usize>,
+    result_filter: Option<&str>,
+    agent_filter: Option<&str>,
+    grep_filter: Option<&str>,
+    include_worktrees: bool,
+    scan_all_corrupt: bool,
     warnings: &[String],
 ) -> Result<Value> {
     let mut summaries = Vec::new();
@@ -1454,15 +1801,16 @@ pub fn list_all_command(
     let mut history_matched = 0usize;
     let has_filters = result_filter.is_some() || agent_filter.is_some() || grep_filter.is_some();
 
-    for project in projects {
-        let snap = list_project_snapshot(
-            project,
-            history_limit,
-            result_filter,
-            agent_filter,
-            grep_filter,
-            include_worktrees,
-        );
+    let snapshots = collect_project_snapshots(
+        projects,
+        history_limit,
+        result_filter,
+        agent_filter,
+        grep_filter,
+        include_worktrees,
+        scan_all_corrupt,
+    );
+    for snap in snapshots {
         summaries.push(snap.summary);
         sessions.extend(snap.sessions);
         corrupt.extend(snap.corrupt);

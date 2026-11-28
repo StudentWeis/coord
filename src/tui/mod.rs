@@ -2,18 +2,24 @@ pub mod app;
 pub mod view;
 
 use crate::error::{CoordinationError, Result};
+use crate::osc7577::{
+    OSC7577_TOKEN_ENV, ProgramResumeSender, format_osc7577_clear, format_osc7577_resume,
+};
+use crate::path_util::canonicalize_clean;
 use crate::store::StateStore;
 use app::DashboardApp;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct TerminalGuard;
 
@@ -34,11 +40,18 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn write_escape_sequence(seq: &str) {
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(seq.as_bytes());
+    let _ = stdout.flush();
+}
+
 pub fn run_dashboard(
     state_dir: Option<PathBuf>,
     global_mode: bool,
     current_repo: Option<PathBuf>,
     initial_state_dir: Option<PathBuf>,
+    resume_argv: &[String],
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(CoordinationError::new(
@@ -51,25 +64,63 @@ pub fn run_dashboard(
         None => None,
     };
 
+    let osc7577_sender = std::env::var(OSC7577_TOKEN_ENV)
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(|token| ProgramResumeSender {
+            token,
+            pid: std::process::id(),
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+
     let _guard = TerminalGuard::enter().map_err(|e| {
         CoordinationError::new(format!("cannot initialize terminal dashboard: {e}"))
     })?;
+
+    if let Some(ref sender) = osc7577_sender {
+        let cwd = std::env::current_dir().ok().map(|p| {
+            canonicalize_clean(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        });
+        if let Some(seq) = format_osc7577_resume(resume_argv, cwd.as_deref(), sender) {
+            write_escape_sequence(&seq);
+        }
+    }
+
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|e| CoordinationError::new(format!("cannot create terminal backend: {e}")))?;
 
     let mut app = DashboardApp::new(store, global_mode, current_repo, initial_state_dir);
+    let mut needs_draw = true;
+    let mut last_anim_frame = None;
 
     loop {
-        app.poll();
+        if app.poll() {
+            needs_draw = true;
+        }
         let now = Instant::now();
         if app.pending.is_none() && app.stop_target.is_none() && now >= app.next_refresh {
             app.refresh();
         }
 
-        terminal
-            .draw(|frame| view::draw(frame, &mut app))
-            .map_err(|e| CoordinationError::new(format!("dashboard draw failed: {e}")))?;
+        if let Some(seq) = app.pending_osc52.take() {
+            write_escape_sequence(&seq);
+        }
+
+        let current_anim_frame = app.animation_tick();
+        if needs_draw || Some(current_anim_frame) != last_anim_frame {
+            terminal
+                .draw(|frame| view::draw(frame, &mut app))
+                .map_err(|e| CoordinationError::new(format!("dashboard draw failed: {e}")))?;
+            needs_draw = false;
+            last_anim_frame = Some(current_anim_frame);
+        }
 
         if event::poll(Duration::from_millis(120))
             .map_err(|e| CoordinationError::new(format!("dashboard input poll failed: {e}")))?
@@ -81,18 +132,35 @@ pub fn run_dashboard(
                     if !app.handle_key(key) {
                         break;
                     }
+                    needs_draw = true;
                 }
                 Event::Mouse(mouse) => {
+                    let actionable = matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    );
                     if !app.handle_mouse(mouse) {
                         break;
+                    }
+                    if actionable {
+                        needs_draw = true;
                     }
                 }
                 Event::Resize(_, _) => {
                     let _ = terminal.clear();
+                    needs_draw = true;
                 }
                 _ => {}
             }
         }
+    }
+
+    if let Some(ref sender) = osc7577_sender
+        && let Some(seq) = format_osc7577_clear(sender)
+    {
+        write_escape_sequence(&seq);
     }
 
     Ok(())

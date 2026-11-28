@@ -166,15 +166,18 @@ pub enum Commands {
         display: HistoryFilterArgs,
     },
 
-    /// Inspect residual managed worktrees and safe cleanup commands
+    /// Inspect or prune residual managed worktrees
     Worktrees {
-        /// Inspect residual worktrees across all discovered projects
-        #[arg(long)]
+        /// Operate across all discovered projects
+        #[arg(long, global = true)]
         all: bool,
 
         /// Emit machine-readable JSON
-        #[arg(long)]
+        #[arg(long, global = true)]
         json: bool,
+
+        #[command(subcommand)]
+        action: Option<WorktreesAction>,
     },
 
     /// Manage discovered and pinned projects for global views
@@ -355,6 +358,18 @@ pub enum Commands {
     Completions {
         #[arg(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreesAction {
+    /// List residual managed worktrees and safe cleanup commands
+    List,
+    /// Safely remove merged, clean (reclaimable) managed worktrees and their session branches
+    Prune {
+        /// Preview reclaimable worktrees without removing directories or branches
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 

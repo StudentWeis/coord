@@ -351,3 +351,130 @@ fn resume_from_adopts_abandoned_worktree_and_prevents_double_resume() {
             .contains("already resumed as new-wt")
     );
 }
+
+#[test]
+fn worktrees_prune_reclaims_merged_clean_and_skips_dirty_or_unmerged() {
+    let env = RepoEnv::new();
+
+    // 1. Merged and clean worktree -> reclaimable
+    let s_clean = env.ok_in(
+        &env.repo,
+        &[
+            "start",
+            "--session-id",
+            "wt-clean",
+            "--task",
+            "Clean integrated worktree",
+            "--scope",
+            "src/clean.rs",
+            "--worktree",
+            "new",
+            "--json",
+        ],
+    );
+    let wt_clean = PathBuf::from(s_clean["record"]["worktree"].as_str().unwrap());
+    fs::write(wt_clean.join("src/clean.rs"), "pub fn clean() {}\n").unwrap();
+    RepoEnv::git(&wt_clean, &["add", "src/clean.rs"]);
+    RepoEnv::git(&wt_clean, &["commit", "-m", "clean work"]);
+    env.ok_in(
+        &wt_clean,
+        &[
+            "finish",
+            "--id",
+            "wt-clean",
+            "--result",
+            "completed",
+            "--summary",
+            "Integrated",
+            "--json",
+        ],
+    );
+
+    // 2. Dirty abandoned worktree -> skipped
+    let s_dirty = env.ok_in(
+        &env.repo,
+        &[
+            "start",
+            "--session-id",
+            "wt-dirty",
+            "--task",
+            "Dirty abandoned worktree",
+            "--scope",
+            "src/dirty.rs",
+            "--worktree",
+            "new",
+            "--json",
+        ],
+    );
+    let wt_dirty = PathBuf::from(s_dirty["record"]["worktree"].as_str().unwrap());
+    fs::write(wt_dirty.join("src/dirty.rs"), "// dirty\n").unwrap();
+    env.ok_in(
+        &wt_dirty,
+        &[
+            "finish",
+            "--id",
+            "wt-dirty",
+            "--result",
+            "abandoned",
+            "--json",
+        ],
+    );
+
+    // 3. Unmerged committed worktree -> skipped
+    let s_unmerged = env.ok_in(
+        &env.repo,
+        &[
+            "start",
+            "--session-id",
+            "wt-unmerged",
+            "--task",
+            "Unmerged worktree",
+            "--scope",
+            "src/unmerged.rs",
+            "--worktree",
+            "new",
+            "--json",
+        ],
+    );
+    let wt_unmerged = PathBuf::from(s_unmerged["record"]["worktree"].as_str().unwrap());
+    fs::write(wt_unmerged.join("src/unmerged.rs"), "pub fn wip() {}\n").unwrap();
+    RepoEnv::git(&wt_unmerged, &["add", "src/unmerged.rs"]);
+    RepoEnv::git(&wt_unmerged, &["commit", "-m", "unmerged commit"]);
+    env.ok_in(
+        &wt_unmerged,
+        &[
+            "finish",
+            "--id",
+            "wt-unmerged",
+            "--result",
+            "abandoned",
+            "--json",
+        ],
+    );
+
+    // Dry-run previews reclamation without removing any directory or branch.
+    let preview = env.ok_in(&env.repo, &["worktrees", "prune", "--dry-run", "--json"]);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["reclaimed"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["reclaimed"][0]["session_id"], "wt-clean");
+    assert_eq!(preview["skipped"].as_array().unwrap().len(), 2);
+    assert!(wt_clean.is_dir());
+
+    // Actual prune removes only wt-clean and its merged branch, preserving dirty & unmerged worktrees.
+    let pruned = env.ok_in(&env.repo, &["worktrees", "prune", "--json"]);
+    assert_eq!(pruned["dry_run"], false);
+    assert_eq!(pruned["reclaimed"].as_array().unwrap().len(), 1);
+    assert_eq!(pruned["reclaimed"][0]["session_id"], "wt-clean");
+    assert_eq!(pruned["reclaimed"][0]["branch_deleted"], true);
+    assert_eq!(pruned["skipped"].as_array().unwrap().len(), 2);
+
+    assert!(!wt_clean.exists());
+    assert!(wt_dirty.is_dir());
+    assert!(wt_unmerged.is_dir());
+    let branch_check = Command::new("git")
+        .current_dir(&env.repo)
+        .args(["rev-parse", "--verify", "refs/heads/coord/wt-clean"])
+        .output()
+        .unwrap();
+    assert!(!branch_check.status.success());
+}

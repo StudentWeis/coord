@@ -3,7 +3,9 @@ use clap_complete::generate;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-use agent_coord::cli::{Cli, Commands, ProjectsAction, SkillAction, SkillTargetArgs};
+use agent_coord::cli::{
+    Cli, Commands, ProjectsAction, SkillAction, SkillTargetArgs, WorktreesAction,
+};
 use agent_coord::engine::{
     ListOptions, StartParams, UpdateParams, cleanup_command, finish_command, heartbeat_command,
     inspect_repo_worktrees, list_command, start_command, update_command, wait_command,
@@ -14,9 +16,9 @@ use agent_coord::git::{find_repo, resolve_state_dir};
 use agent_coord::model::record::DEFAULT_HISTORY_LIMIT;
 use agent_coord::path_util::{expand_tilde, resolve_clean_or_lexical};
 use agent_coord::registry::{
-    discover_projects, list_all_command, list_project_snapshot, load_config,
-    maybe_register_project, prune_projects, register_project, registry_path, remove_project,
-    set_project_pinned,
+    collect_project_snapshots, discover_projects, list_all_command, list_all_command_opts,
+    load_config, maybe_register_project, prune_projects, reclaim_worktrees_locked,
+    register_project, registry_path, remove_project, set_project_pinned,
 };
 use agent_coord::skill::{
     SkillTarget, install_skill, resolve_skill_target, skill_status, uninstall_skill,
@@ -121,10 +123,11 @@ fn execute(cli: Cli) -> Result<()> {
                         all,
                     );
                     let (config, _) = load_config();
-                    let summaries: Vec<_> = projects
-                        .iter()
-                        .map(|p| list_project_snapshot(p, None, None, None, None, true).summary)
-                        .collect();
+                    let summaries: Vec<_> =
+                        collect_project_snapshots(&projects, None, None, None, None, true, false)
+                            .into_iter()
+                            .map(|s| s.summary)
+                            .collect();
                     json!({
                         "projects": summaries,
                         "scan_roots": config.scan_roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>(),
@@ -167,13 +170,14 @@ fn execute(cli: Cli) -> Result<()> {
                 None,
                 false,
             );
-            let result = list_all_command(
+            let result = list_all_command_opts(
                 &projects,
                 limit,
                 display.result.map(|r| r.as_str()),
                 display.agent.as_deref(),
                 display.grep.as_deref(),
                 true,
+                display.show_corrupt,
                 &warnings,
             )?;
             print_result(
@@ -190,7 +194,11 @@ fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
 
-        Commands::Worktrees { all: true, json } => {
+        Commands::Worktrees {
+            all: true,
+            json,
+            action,
+        } => {
             let (current_repo, current_state_dir) = try_current_repo(cli.repo.as_deref())?;
             let (projects, warnings) = discover_projects(
                 current_repo.as_deref(),
@@ -199,11 +207,41 @@ fn execute(cli: Cli) -> Result<()> {
                 false,
             );
             let aggregated = list_all_command(&projects, None, None, None, None, true, &warnings)?;
-            let out = json!({
-                "projects": aggregated["projects"],
-                "residual_worktrees": aggregated["residual_worktrees"],
-                "warnings": aggregated["warnings"],
-            });
+            let out = match action.unwrap_or(WorktreesAction::List) {
+                WorktreesAction::List => json!({
+                    "projects": aggregated["projects"],
+                    "residual_worktrees": aggregated["residual_worktrees"],
+                    "warnings": aggregated["warnings"],
+                }),
+                WorktreesAction::Prune { dry_run } => {
+                    let snapshots =
+                        collect_project_snapshots(&projects, None, None, None, None, true, false);
+                    let residuals: Vec<_> = snapshots
+                        .into_iter()
+                        .flat_map(|s| s.residual_worktrees)
+                        .collect();
+                    let (reclaimed, skipped, errors) =
+                        reclaim_worktrees_locked(&residuals, dry_run);
+                    if !errors.is_empty() {
+                        return Err(CoordinationError::with_code(
+                            "git-error",
+                            format!("failed to reclaim {} worktree(s)", errors.len()),
+                            Some(json!({
+                                "reclaimed": reclaimed,
+                                "skipped": skipped,
+                                "errors": errors,
+                            })),
+                        ));
+                    }
+                    json!({
+                        "dry_run": dry_run,
+                        "reclaimed": reclaimed,
+                        "skipped": skipped,
+                        "errors": errors,
+                        "warnings": warnings,
+                    })
+                }
+            };
             print_result(
                 out,
                 &DisplayFlags {
@@ -215,6 +253,22 @@ fn execute(cli: Cli) -> Result<()> {
         }
 
         Commands::Dashboard { all, single } => {
+            let mut resume_argv = vec!["coord".to_string()];
+            if let Some(ref r) = cli.repo {
+                resume_argv.push("--repo".to_string());
+                resume_argv.push(r.clone());
+            }
+            if let Some(ref sd) = cli.state_dir {
+                resume_argv.push("--state-dir".to_string());
+                resume_argv.push(sd.clone());
+            }
+            resume_argv.push("dashboard".to_string());
+            if all {
+                resume_argv.push("--all".to_string());
+            }
+            if single {
+                resume_argv.push("--single".to_string());
+            }
             let explicit_state = cli.state_dir.as_ref().is_some_and(|s| !s.is_empty())
                 || std::env::var("AGENT_COORDINATION_DIR")
                     .ok()
@@ -226,11 +280,11 @@ fn execute(cli: Cli) -> Result<()> {
                 };
                 let repo = find_repo(&start)?;
                 let state_dir = resolve_state_dir(&repo, cli.state_dir.as_deref())?;
-                return run_dashboard(Some(state_dir), false, Some(repo), None);
+                return run_dashboard(Some(state_dir), false, Some(repo), None, &resume_argv);
             }
             let (current_repo, current_state_dir) = try_current_repo(cli.repo.as_deref())?;
             let initial = if all { None } else { current_state_dir.clone() };
-            run_dashboard(current_state_dir, true, current_repo, initial)
+            run_dashboard(current_state_dir, true, current_repo, initial, &resume_argv)
         }
 
         other => {
@@ -242,7 +296,14 @@ fn execute(cli: Cli) -> Result<()> {
             let state_dir = resolve_state_dir(&repo, cli.state_dir.as_deref())?;
             let is_readonly = matches!(
                 other,
-                Commands::List { .. } | Commands::History { .. } | Commands::Worktrees { .. }
+                Commands::List { .. }
+                    | Commands::History { .. }
+                    | Commands::Worktrees {
+                        action: None
+                            | Some(WorktreesAction::List)
+                            | Some(WorktreesAction::Prune { dry_run: true }),
+                        ..
+                    }
             );
             let store = StateStore::new(state_dir.clone(), !is_readonly)?;
             let is_mutation = matches!(
@@ -375,7 +436,7 @@ fn execute(cli: Cli) -> Result<()> {
                     )
                 }
 
-                Commands::Worktrees { json, .. } => {
+                Commands::Worktrees { json, action, .. } => {
                     let raw = list_command(
                         &store,
                         &ListOptions {
@@ -385,6 +446,7 @@ fn execute(cli: Cli) -> Result<()> {
                             grep_filter: None,
                             repo: None,
                             include_worktrees: false,
+                            scan_all_corrupt: false,
                         },
                     )?;
                     let sessions = raw
@@ -393,11 +455,36 @@ fn execute(cli: Cli) -> Result<()> {
                         .cloned()
                         .unwrap_or_default();
                     let residuals = inspect_repo_worktrees(&repo, &store, &sessions);
-                    (
-                        json!({
+                    let payload = match action.unwrap_or(WorktreesAction::List) {
+                        WorktreesAction::List => json!({
                             "residual_worktrees": residuals,
                             "state_dir": store.root.to_string_lossy(),
                         }),
+                        WorktreesAction::Prune { dry_run } => {
+                            let (reclaimed, skipped, errors) =
+                                reclaim_worktrees_locked(&residuals, dry_run);
+                            if !errors.is_empty() {
+                                return Err(CoordinationError::with_code(
+                                    "git-error",
+                                    format!("failed to reclaim {} worktree(s)", errors.len()),
+                                    Some(json!({
+                                        "reclaimed": reclaimed,
+                                        "skipped": skipped,
+                                        "errors": errors,
+                                    })),
+                                ));
+                            }
+                            json!({
+                                "dry_run": dry_run,
+                                "reclaimed": reclaimed,
+                                "skipped": skipped,
+                                "errors": errors,
+                                "state_dir": store.root.to_string_lossy(),
+                            })
+                        }
+                    };
+                    (
+                        payload,
                         DisplayFlags {
                             as_json: json,
                             ..DisplayFlags::default()
@@ -424,6 +511,7 @@ fn execute(cli: Cli) -> Result<()> {
                             grep_filter: display.grep,
                             repo: None,
                             include_worktrees: false,
+                            scan_all_corrupt: display.show_corrupt,
                         },
                     )?;
                     (
@@ -457,6 +545,7 @@ fn execute(cli: Cli) -> Result<()> {
                             grep_filter: display.grep,
                             repo: Some(repo.clone()),
                             include_worktrees: worktrees,
+                            scan_all_corrupt: display.show_corrupt,
                         },
                     )?;
                     (

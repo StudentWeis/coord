@@ -166,6 +166,13 @@ fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
     assert!(app.worktrees_open);
     wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
     assert!(buffer_text(&wide_term).contains("Residual Worktrees (1)"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+    assert!(app.worktrees_confirm.is_some());
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&wide_term).contains("Reclaim coord/20261127T100000-deadbeef"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
+    assert!(app.worktrees_confirm.is_none());
+    assert!(app.worktrees_open);
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     assert!(!app.worktrees_open);
 

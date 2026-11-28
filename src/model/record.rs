@@ -398,13 +398,14 @@ impl ActiveRecord {
     }
 
     pub fn pending_scopes(&self) -> Vec<String> {
+        let ignore_case = self.ignore_case();
         self.write_scopes
             .iter()
             .filter(|scope| {
                 !self
                     .held_scopes
                     .iter()
-                    .any(|held| scope_contains(held, scope, false))
+                    .any(|held| scope_contains(held, scope, ignore_case))
             })
             .cloned()
             .collect()

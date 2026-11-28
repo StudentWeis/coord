@@ -71,12 +71,15 @@ jobs:
           cp "target/${{ matrix.target }}/release/coord" "dist/${PKG_DIR}/coord"
           cp -R skills/coord "dist/${PKG_DIR}/skills/coord"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
-          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" || "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" || "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            "dist/${PKG_DIR}/coord" completions bash > "dist/${PKG_DIR}/completions/coord.bash"
-            "dist/${PKG_DIR}/coord" completions zsh > "dist/${PKG_DIR}/completions/_coord"
-            "dist/${PKG_DIR}/coord" completions fish > "dist/${PKG_DIR}/completions/coord.fish"
-            "dist/${PKG_DIR}/coord" completions powershell > "dist/${PKG_DIR}/completions/_coord.ps1"
+          COMP_BIN="dist/${PKG_DIR}/coord"
+          if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            cargo build --release --locked --bin coord
+            COMP_BIN="target/release/coord"
           fi
+          "${COMP_BIN}" completions bash > "dist/${PKG_DIR}/completions/coord.bash"
+          "${COMP_BIN}" completions zsh > "dist/${PKG_DIR}/completions/_coord"
+          "${COMP_BIN}" completions fish > "dist/${PKG_DIR}/completions/coord.fish"
+          "${COMP_BIN}" completions powershell > "dist/${PKG_DIR}/completions/_coord.ps1"
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
             cp "dist/${PKG_DIR}/completions/coord.bash" dist/coord.bash
             cp "dist/${PKG_DIR}/completions/_coord" dist/_coord
@@ -97,9 +100,15 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/coord.exe" "dist/$PkgDir/coord.exe"
           Copy-Item -Recurse "skills/coord" "dist/$PkgDir/skills/coord"
           Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" "dist/$PkgDir/"
-          if ("${{ matrix.target }}" -eq "x86_64-pc-windows-msvc") {
-            & "dist/$PkgDir/coord.exe" completions powershell | Set-Content -Encoding UTF8 "dist/$PkgDir/completions/_coord.ps1"
+          $CompBin = "dist/$PkgDir/coord.exe"
+          if ("${{ matrix.target }}" -eq "aarch64-pc-windows-msvc") {
+            cargo build --release --locked --bin coord
+            $CompBin = "target/release/coord.exe"
           }
+          & $CompBin completions bash | Set-Content -Encoding utf8NoBOM "dist/$PkgDir/completions/coord.bash"
+          & $CompBin completions zsh | Set-Content -Encoding utf8NoBOM "dist/$PkgDir/completions/_coord"
+          & $CompBin completions fish | Set-Content -Encoding utf8NoBOM "dist/$PkgDir/completions/coord.fish"
+          & $CompBin completions powershell | Set-Content -Encoding utf8NoBOM "dist/$PkgDir/completions/_coord.ps1"
           Compress-Archive -Path "dist/$PkgDir" -DestinationPath "dist/$PkgDir.zip"
           Remove-Item -Recurse -Force "dist/$PkgDir"
 

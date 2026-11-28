@@ -2,8 +2,8 @@ use crate::path_util::short_path;
 use crate::time_util::{format_duration, local_day_and_time, utc_now};
 use crate::tui::app::{
     CorruptConfirmMode, DashboardApp, HistoryFilter, MouseAction, MouseRegion, PaneFocus,
-    ProjectListEntry, SIDEBAR_MIN_WIDTH, SPINNER, StyledLine, build_detail_lines, ellipsis,
-    text_width, wrap_lines,
+    ProjectListEntry, SIDEBAR_MIN_WIDTH, SPINNER, StyledLine, WorktreeConfirmMode,
+    build_detail_lines, ellipsis, text_width, wrap_lines,
 };
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -485,32 +485,52 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 row += 1;
             }
         }
-        let footer_msg = if !app.action_error.is_empty() {
-            (
-                &app.action_error as &str,
+        if let Some(ref confirm) = app.worktrees_confirm {
+            let label = match confirm {
+                WorktreeConfirmMode::One(target) => target.branch.clone(),
+                WorktreeConfirmMode::All => {
+                    let count = items.iter().filter(|w| w.status == "reclaimable").count();
+                    format!("all {count} reclaimable worktree(s)")
+                }
+            };
+            put_str(
+                buf,
+                top + box_h - 3,
+                x + 2,
+                &format!(
+                    "Reclaim {label} (non-forced git worktree remove + branch -d)? y/Enter confirm · n/Esc cancel"
+                ),
                 style_for("blocked", no_color).add_modifier(Modifier::BOLD),
-            )
-        } else if !app.action_message.is_empty() {
-            (&app.action_message as &str, style_for("muted", no_color))
+                inner_w,
+            );
         } else {
-            (
-                "Safety: copies non-forced git worktree remove commands only; never auto-deletes",
-                style_for("muted", no_color),
-            )
-        };
-        put_str(
-            buf,
-            top + box_h - 3,
-            x + 2,
-            footer_msg.0,
-            footer_msg.1,
-            inner_w,
-        );
+            let footer_msg = if !app.action_error.is_empty() {
+                (
+                    &app.action_error as &str,
+                    style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+                )
+            } else if !app.action_message.is_empty() {
+                (&app.action_message as &str, style_for("muted", no_color))
+            } else {
+                (
+                    "Safety: x/X reclaims merged clean worktrees only (never --force or -D)",
+                    style_for("muted", no_color),
+                )
+            };
+            put_str(
+                buf,
+                top + box_h - 3,
+                x + 2,
+                footer_msg.0,
+                footer_msg.1,
+                inner_w,
+            );
+        }
         put_str(
             buf,
             top + box_h - 2,
             x + 2,
-            "↑↓ select · c copy cleanup/inspect cmd · o open shell · r refresh · Esc back",
+            "↑↓ select · x reclaim · X reclaim all · c copy cmd · o open shell · r refresh · Esc back",
             style_for("muted", no_color),
             inner_w,
         );
@@ -643,7 +663,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         help_lines.extend_from_slice(&[
             "c               Copy native agent resume command",
             "o / g           Open worktree shell / resume agent in terminal",
-            "w / !           Inspect residual worktrees / corrupt records",
+            "w / !           Inspect/reclaim residual worktrees / corrupt records",
             "x               Abandon selected active lease (with confirm)",
             "r / m           Refresh now / toggle spinner motion",
             "q / Esc         Quit dashboard / close active overlay",
@@ -1459,7 +1479,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         );
     }
 
-    let detail_hint = if DashboardApp::terminal_integration_available() {
+    let detail_hint = if app.terminal_available {
         "↑↓ scroll · o/g open · c copy · Tab pane"
     } else {
         "↑↓ scroll · c copy resume cmd · Tab pane"

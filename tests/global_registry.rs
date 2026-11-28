@@ -136,3 +136,65 @@ fn global_discovery_disambiguates_duplicate_names_and_runs_outside_git() {
     assert_eq!(pruned_list.len(), 1);
     assert!(repo_a.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_registry_emits_warning_and_prune_preserves_permission_blocked_repos() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+    let home = root.join("home");
+    let blocked_parent = root.join("restricted");
+    let hidden_repo = blocked_parent.join("secret-repo");
+    let outside = root.join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    init_repo(&hidden_repo);
+
+    let registry_file = home.join("registry.json");
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_coord"))
+            .current_dir(&outside)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("COORD_CONFIG", home.join("config.toml"))
+            .env("COORD_REGISTRY", &registry_file)
+            .env("COORD_SCAN_ROOTS", root.join("empty-scan"))
+            .env("COORD_TZ", "+00:00")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "coord {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    run(&["projects", "add", &hidden_repo.to_string_lossy(), "--json"]);
+
+    // 1. Permission-blocked parent must NOT cause `projects prune --include-pinned` to delete the entry.
+    fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::symlink_metadata(&hidden_repo).is_err() {
+        let pruned = run(&["projects", "prune", "--include-pinned", "--json"]);
+        assert_eq!(pruned["pruned"].as_array().unwrap().len(), 0);
+        assert_eq!(pruned["remaining"], 1);
+    }
+    fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Unreadable registry.json must emit a clear read warning rather than silently pretending empty.
+    fs::set_permissions(&registry_file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_to_string(&registry_file).is_err() {
+        let listed = run(&["projects", "list", "--json"]);
+        let warnings = listed["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| {
+            w.as_str()
+                .unwrap_or("")
+                .contains("cannot read global project registry")
+        }));
+    }
+    fs::set_permissions(&registry_file, fs::Permissions::from_mode(0o644)).unwrap();
+}

@@ -375,6 +375,9 @@ pub fn print_result(mut result: Value, flags: &DisplayFlags) {
         if let Some(record) = result.get("record") {
             let status = str_field(record, "status");
             if status == "working" || status == "blocked" {
+                let wt = str_field(record, "worktree");
+                let ignore_case =
+                    !wt.is_empty() && crate::path_util::ignores_case(std::path::Path::new(wt));
                 let write_scopes = vec_str_field(record, "write_scopes");
                 let held_scopes = vec_str_field(record, "held_scopes");
                 let pending: Vec<String> = write_scopes
@@ -382,7 +385,7 @@ pub fn print_result(mut result: Value, flags: &DisplayFlags) {
                     .filter(|scope| {
                         !held_scopes
                             .iter()
-                            .any(|held| scope_contains(held, scope, false))
+                            .any(|held| scope_contains(held, scope, ignore_case))
                     })
                     .collect();
                 if let Some(obj) = result.as_object_mut() {
@@ -502,6 +505,59 @@ pub fn print_result(mut result: Value, flags: &DisplayFlags) {
                     str_field(c, "error")
                 );
             }
+        }
+        return;
+    }
+
+    if let Some(reclaimed) = result.get("reclaimed").and_then(|v| v.as_array()) {
+        let dry_run = result.get("dry_run").and_then(|v| v.as_bool()) == Some(true);
+        if reclaimed.is_empty() {
+            println!("No reclaimable managed worktrees.");
+        } else if dry_run {
+            println!(
+                "Would reclaim {} managed worktree(s) (--dry-run):",
+                reclaimed.len()
+            );
+            for item in reclaimed {
+                println!(
+                    "- {}\t{}\t{}",
+                    str_field(item, "project"),
+                    str_field(item, "branch"),
+                    str_field(item, "worktree")
+                );
+            }
+        } else {
+            println!("Reclaimed {} managed worktree(s):", reclaimed.len());
+            for item in reclaimed {
+                println!(
+                    "- {}\t{}\t{}",
+                    str_field(item, "project"),
+                    str_field(item, "branch"),
+                    str_field(item, "worktree")
+                );
+            }
+        }
+        if let Some(skipped) = result.get("skipped").and_then(|v| v.as_array()) {
+            for item in skipped {
+                println!(
+                    "SKIPPED\t{}\t{}\t{}",
+                    str_field(item, "status"),
+                    str_field(item, "worktree"),
+                    str_field(item, "reason")
+                );
+            }
+        }
+        if let Some(errors) = result.get("errors").and_then(|v| v.as_array()) {
+            for item in errors {
+                println!(
+                    "ERROR\t{}\t{}",
+                    str_field(item, "worktree"),
+                    str_field(item, "error")
+                );
+            }
+        }
+        for w in vec_str_field(&result, "warnings") {
+            println!("WARNING\t{w}");
         }
         return;
     }

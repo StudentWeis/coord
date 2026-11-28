@@ -53,6 +53,17 @@ pub struct QuarantineReport {
     pub state_dir: String,
 }
 
+fn path_exists_checked(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoordinationError::new(format!(
+            "cannot inspect ledger path {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     let parent = path
         .parent()
@@ -157,19 +168,35 @@ impl StateStore {
         Ok(self.active.join(format!("{session_id}.json")))
     }
 
+    pub fn has_active(&self, session_id: &str) -> Result<bool> {
+        path_exists_checked(&self.active_path(session_id)?)
+    }
+
     pub fn load_active(
         &self,
         exclude_id: Option<&str>,
     ) -> Result<(Vec<ActiveRecord>, Vec<CorruptEntry>)> {
         let mut records = Vec::new();
         let mut corrupt = Vec::new();
-        if !self.active.exists() {
-            return Ok((records, corrupt));
+        let read_dir = match fs::read_dir(&self.active) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((records, corrupt));
+            }
+            Err(err) => {
+                return Err(CoordinationError::new(format!(
+                    "cannot read active ledger {}: {err}",
+                    self.active.display()
+                )));
+            }
+        };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in read_dir {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                paths.push(path);
+            }
         }
-        let mut paths: Vec<PathBuf> = fs::read_dir(&self.active)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-            .collect();
         paths.sort();
         for path in paths {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -215,14 +242,19 @@ impl StateStore {
     pub fn load_one(&self, session_id: &str) -> Result<ActiveRecord> {
         let validated = validate_session_id(session_id)?;
         let path = self.active.join(format!("{validated}.json"));
-        if !path.exists() {
-            return Err(CoordinationError::new(format!(
-                "active session not found: {validated}"
-            )));
-        }
-        let raw = fs::read_to_string(&path).map_err(|e| {
-            CoordinationError::new(format!("cannot read active session {validated}: {e}"))
-        })?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoordinationError::new(format!(
+                    "active session not found: {validated}"
+                )));
+            }
+            Err(err) => {
+                return Err(CoordinationError::new(format!(
+                    "cannot read active session {validated}: {err}"
+                )));
+            }
+        };
         ActiveRecord::parse_and_validate(&raw, validated)
     }
 
@@ -234,28 +266,72 @@ impl StateStore {
     }
 
     pub fn load_history(&self) -> Result<(Vec<HistoryRecord>, Vec<CorruptEntry>)> {
+        let (records, _, corrupt) = self.load_history_limited(None, true)?;
+        Ok((records, corrupt))
+    }
+
+    pub fn load_history_limited(
+        &self,
+        recent_limit: Option<usize>,
+        scan_all_corrupt: bool,
+    ) -> Result<(Vec<HistoryRecord>, usize, Vec<CorruptEntry>)> {
         let mut records = Vec::new();
         let mut corrupt = Vec::new();
-        if !self.history.exists() {
-            return Ok((records, corrupt));
+        let read_dir = match fs::read_dir(&self.history) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((records, 0, corrupt));
+            }
+            Err(err) => {
+                return Err(CoordinationError::new(format!(
+                    "cannot read history ledger {}: {err}",
+                    self.history.display()
+                )));
+            }
+        };
+        let mut day_dirs: Vec<PathBuf> = Vec::new();
+        for entry in read_dir {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                day_dirs.push(entry.path());
+            }
         }
-        let mut day_dirs: Vec<PathBuf> = fs::read_dir(&self.history)?
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        day_dirs.sort();
+        // Traverse newest day directories first so bounded queries avoid reading ancient archives.
+        day_dirs.sort_by(|a, b| b.cmp(a));
+        let mut history_total = 0usize;
+        let mut extra_days_loaded = 0usize;
+
         for day_dir in day_dirs {
             let Some(day_name) = day_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let mut files: Vec<PathBuf> = match fs::read_dir(&day_dir) {
-                Ok(iter) => iter
-                    .filter_map(|e| e.ok().map(|entry| entry.path()))
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-                    .collect(),
-                Err(_) => continue,
+            let entries = match fs::read_dir(&day_dir) {
+                Ok(iter) => iter,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CoordinationError::new(format!(
+                        "cannot read history directory {}: {err}",
+                        day_dir.display()
+                    )));
+                }
             };
-            files.sort();
+            let mut files: Vec<PathBuf> = Vec::new();
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    files.push(path);
+                }
+            }
+            files.sort_by(|a, b| b.cmp(a));
+
+            let count_only = !scan_all_corrupt
+                && recent_limit.is_some_and(|limit| limit > 0 && records.len() >= limit)
+                && extra_days_loaded >= 1;
+            if count_only {
+                history_total += files.len();
+                continue;
+            }
+
             for path in files {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
@@ -281,7 +357,10 @@ impl StateStore {
                     }
                 };
                 match HistoryRecord::parse_and_validate(&raw, stem) {
-                    Ok(rec) => records.push(rec),
+                    Ok(rec) => {
+                        history_total += 1;
+                        records.push(rec);
+                    }
                     Err(err) => corrupt.push(CorruptEntry {
                         location: None,
                         file: rel_file,
@@ -292,20 +371,32 @@ impl StateStore {
                     }),
                 }
             }
+
+            if recent_limit.is_some_and(|limit| limit > 0 && records.len() >= limit) {
+                extra_days_loaded += 1;
+            }
         }
-        Ok((records, corrupt))
+        corrupt.sort_by(|a, b| a.file.cmp(&b.file));
+        Ok((records, history_total, corrupt))
     }
 
     pub fn has_any_history_file(&self, session_id: &str) -> Result<bool> {
         let session_id = validate_session_id(session_id)?;
-        if !self.history.exists() {
-            return Ok(false);
-        }
+        let read_dir = match fs::read_dir(&self.history) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(CoordinationError::new(format!(
+                    "cannot read history ledger {}: {err}",
+                    self.history.display()
+                )));
+            }
+        };
         let target_name = format!("{session_id}.json");
-        for entry in fs::read_dir(&self.history)? {
-            let Ok(entry) = entry else { continue };
-            let dir = entry.path();
-            if dir.is_dir() && dir.join(&target_name).exists() {
+        for entry in read_dir {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && path_exists_checked(&entry.path().join(&target_name))?
+            {
                 return Ok(true);
             }
         }
@@ -314,17 +405,23 @@ impl StateStore {
 
     pub fn find_history(&self, session_id: &str) -> Result<Option<(PathBuf, HistoryRecord)>> {
         let session_id = validate_session_id(session_id)?;
-        if !self.history.exists() {
-            return Ok(None);
-        }
+        let read_dir = match fs::read_dir(&self.history) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CoordinationError::new(format!(
+                    "cannot read history ledger {}: {err}",
+                    self.history.display()
+                )));
+            }
+        };
         let target_name = format!("{session_id}.json");
         let mut matches = Vec::new();
-        for entry in fs::read_dir(&self.history)? {
-            let Ok(entry) = entry else { continue };
-            let dir = entry.path();
-            if dir.is_dir() {
-                let candidate = dir.join(&target_name);
-                if candidate.exists() {
+        for entry in read_dir {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let candidate = entry.path().join(&target_name);
+                if path_exists_checked(&candidate)? {
                     matches.push(candidate);
                 }
             }

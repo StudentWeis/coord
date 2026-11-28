@@ -1,13 +1,15 @@
 use crate::engine::{ListOptions, finish_command, list_command};
 use crate::integrations::{
-    copy_text, detect_terminal_provider, format_resume_command, open_in_terminal, resume_argv,
+    copy_text_local, detect_terminal_provider, format_osc52_sequence, format_resume_command,
+    open_in_terminal, resume_argv,
 };
 use crate::model::record::FinishResult;
 use crate::model::scope::scope_contains;
-use crate::path_util::{canonicalize_clean, short_path};
+use crate::path_util::{canonicalize_clean, ignores_case, short_path};
 use crate::registry::{
-    ProjectSummary, ResidualWorktree, discover_projects, inspect_residual_worktrees,
-    list_project_snapshot, load_config, worktrees_dir,
+    ProjectSummary, ResidualWorktree, collect_project_snapshots, discover_projects,
+    inspect_residual_worktrees, list_project_snapshot, load_config, reclaim_worktrees_locked,
+    worktrees_dir,
 };
 use crate::store::{CorruptEntry, QuarantineReport, StateStore};
 use crate::time_util::{parse_time, relative_time};
@@ -15,10 +17,11 @@ use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -85,12 +88,19 @@ pub enum JobPayload {
         cache: BTreeMap<String, CachedProjectData>,
         warnings: Vec<String>,
     },
-    Copied(String),
+    Copied {
+        label: String,
+        osc52: Option<String>,
+    },
     OpenedTerminal {
         label: String,
         provider: &'static str,
     },
     Quarantined(usize),
+    Reclaimed {
+        reclaimed: usize,
+        skipped: usize,
+    },
     Finished,
 }
 
@@ -100,6 +110,7 @@ pub enum JobKind {
     Copy,
     Finish,
     Quarantine,
+    ReclaimWorktrees,
     TerminalOpen,
 }
 
@@ -110,6 +121,7 @@ impl JobKind {
             Self::Copy => "Copying",
             Self::Finish => "Stopping",
             Self::Quarantine => "Quarantining",
+            Self::ReclaimWorktrees => "Reclaiming",
             Self::TerminalOpen => "Opening",
         }
     }
@@ -144,6 +156,25 @@ pub struct MouseRegion {
 pub enum CorruptConfirmMode {
     One(CorruptEntry),
     All,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorktreeConfirmMode {
+    One(Box<ResidualWorktree>),
+    All,
+}
+
+fn copy_for_tui(text: &str) -> std::result::Result<Option<String>, String> {
+    if copy_text_local(text) {
+        return Ok(None);
+    }
+    if std::io::stdout().is_terminal() {
+        return Ok(Some(format_osc52_sequence(text)));
+    }
+    Err(
+        "clipboard unavailable: install pbcopy/wl-copy/xclip/xsel or run in an OSC 52 terminal"
+            .to_string(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -406,9 +437,12 @@ pub fn build_detail_lines(
             }
         }
         all_scopes.sort();
+        let ignore_case = ignores_case(Path::new(str_val(record, "worktree")));
         let mut labels = BTreeMap::new();
         for s in &all_scopes {
-            let is_held = held_scopes.iter().any(|h| scope_contains(h, s, false));
+            let is_held = held_scopes
+                .iter()
+                .any(|h| scope_contains(h, s, ignore_case));
             let tag = if finished {
                 if is_held {
                     "previously held"
@@ -592,6 +626,7 @@ pub struct DashboardApp {
     pub project_picker_selected: usize,
     pub worktrees_open: bool,
     pub worktrees_selected: usize,
+    pub worktrees_confirm: Option<WorktreeConfirmMode>,
     pub residual_worktrees: Vec<ResidualWorktree>,
     pub sessions: Vec<Value>,
     pub history_records: Vec<Value>,
@@ -625,6 +660,8 @@ pub struct DashboardApp {
     pub message_until: Instant,
     pub changed: BTreeMap<(String, String), Instant>,
     pub pending: Option<PendingJob>,
+    pub pending_osc52: Option<String>,
+    pub terminal_available: bool,
     pub mouse_regions: Vec<MouseRegion>,
 }
 
@@ -670,6 +707,7 @@ impl DashboardApp {
             project_picker_selected: 0,
             worktrees_open: false,
             worktrees_selected: 0,
+            worktrees_confirm: None,
             residual_worktrees: Vec::new(),
             sessions: Vec::new(),
             history_records: Vec::new(),
@@ -703,6 +741,8 @@ impl DashboardApp {
             message_until: now,
             changed: BTreeMap::new(),
             pending: None,
+            pending_osc52: None,
+            terminal_available: Self::terminal_integration_available(),
             mouse_regions: Vec::new(),
         }
     }
@@ -818,6 +858,7 @@ impl DashboardApp {
         self.loading_more_history = false;
         self.corrupt_selected = 0;
         self.worktrees_selected = 0;
+        self.worktrees_confirm = None;
         self.apply_cached_view();
         self.select(0);
         self.next_refresh = Instant::now();
@@ -1061,19 +1102,36 @@ impl DashboardApp {
                 let current_key = current_state_dir
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
+                let shared_hist = if selected_key.is_none() && need_history {
+                    Some(requested_limit)
+                } else {
+                    None
+                };
+                let snapshots = collect_project_snapshots(
+                    &projects,
+                    shared_hist,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                );
                 let mut summaries = Vec::with_capacity(projects.len());
                 let mut cache = BTreeMap::new();
-                for project in &projects {
+                for (project, mut snap) in projects.iter().zip(snapshots) {
                     let key = project.state_dir.to_string_lossy().into_owned();
-                    let load_hist = if selected_key.as_deref() == Some(key.as_str())
-                        || (selected_key.is_none() && need_history)
-                    {
-                        Some(requested_limit)
-                    } else {
-                        None
-                    };
-                    let mut snap =
-                        list_project_snapshot(project, load_hist, None, None, None, true);
+                    let mut hist_loaded = shared_hist.is_some();
+                    if need_history && selected_key.as_deref() == Some(key.as_str()) {
+                        snap = list_project_snapshot(
+                            project,
+                            Some(requested_limit),
+                            None,
+                            None,
+                            None,
+                            true,
+                        );
+                        hist_loaded = true;
+                    }
                     snap.summary.is_current = Some(current_key.as_deref() == Some(key.as_str()));
                     summaries.push(snap.summary);
                     cache.insert(
@@ -1082,7 +1140,7 @@ impl DashboardApp {
                             sessions: snap.sessions,
                             history: snap.history,
                             history_total: snap.history_total,
-                            history_loaded: load_hist.is_some(),
+                            history_loaded: hist_loaded,
                             corrupt: snap.corrupt,
                             residual_worktrees: snap.residual_worktrees,
                         },
@@ -1107,6 +1165,7 @@ impl DashboardApp {
                         grep_filter: None,
                         repo: None,
                         include_worktrees: false,
+                        scan_all_corrupt: false,
                     },
                 )
                 .map_err(|e| e.message)?;
@@ -1224,18 +1283,24 @@ impl DashboardApp {
         })
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
         let now = Instant::now();
-        if now >= self.message_until {
+        let mut dirty = false;
+        if !self.action_message.is_empty() && now >= self.message_until {
             self.action_message.clear();
+            dirty = true;
         }
+        let prev_changed = self.changed.len();
         self.changed.retain(|_, &mut end| end > now);
+        if self.changed.len() != prev_changed {
+            dirty = true;
+        }
 
         let Some(ref pending) = self.pending else {
-            return;
+            return dirty;
         };
         let Ok(outcome) = pending.rx.try_recv() else {
-            return;
+            return dirty;
         };
         let kind = pending.kind;
         self.pending = None;
@@ -1304,8 +1369,11 @@ impl DashboardApp {
                     self.error.clear();
                     self.finalize_refresh_state();
                 }
-                JobPayload::Copied(text) => {
-                    self.set_message(format!("✓ Copied: {text}"));
+                JobPayload::Copied { label, osc52 } => {
+                    if let Some(seq) = osc52 {
+                        self.pending_osc52 = Some(seq);
+                    }
+                    self.set_message(format!("✓ Copied: {label}"));
                 }
                 JobPayload::OpenedTerminal { label, provider } => {
                     self.set_message(format!("✓ Opened in {provider}: {label}"));
@@ -1314,6 +1382,15 @@ impl DashboardApp {
                     self.set_message(format!(
                         "✓ Quarantined {count} corrupt record(s) to corrupt/"
                     ));
+                }
+                JobPayload::Reclaimed { reclaimed, skipped } => {
+                    if skipped > 0 {
+                        self.set_message(format!(
+                            "✓ Reclaimed {reclaimed} worktree(s) ({skipped} skipped)"
+                        ));
+                    } else {
+                        self.set_message(format!("✓ Reclaimed {reclaimed} worktree(s)"));
+                    }
                 }
                 JobPayload::Finished => {
                     self.set_message(
@@ -1330,12 +1407,17 @@ impl DashboardApp {
                 self.loading_more_history = false;
                 self.next_refresh = now + REFRESH_INTERVAL;
             }
-        } else if matches!(kind, JobKind::Finish | JobKind::Quarantine) {
+        } else if matches!(
+            kind,
+            JobKind::Finish | JobKind::Quarantine | JobKind::ReclaimWorktrees
+        ) {
             self.refresh();
         }
+        true
     }
 
     fn finalize_refresh_state(&mut self) {
+        self.terminal_available = Self::terminal_integration_available();
         let current_corrupt: BTreeSet<(String, String, String, String)> =
             self.corrupt.iter().map(Self::corrupt_key).collect();
         self.ignored_corrupt.retain(|k| current_corrupt.contains(k));
@@ -1347,6 +1429,8 @@ impl DashboardApp {
             self.corrupt_selected = self.corrupt_selected.min(self.corrupt.len() - 1);
         }
         if self.residual_worktrees.is_empty() {
+            self.worktrees_open = false;
+            self.worktrees_confirm = None;
             self.worktrees_selected = 0;
         } else {
             self.worktrees_selected = self
@@ -1357,6 +1441,39 @@ impl DashboardApp {
         self.updated = Local::now().format("%H:%M:%S").to_string();
         let idx = self.index_in(&self.filtered_records()) as isize;
         self.select(idx);
+    }
+
+    pub fn animation_tick(&self) -> (Option<usize>, Option<usize>) {
+        let busy_frame = self.pending.as_ref().and_then(|pending| {
+            let elapsed = pending.started.elapsed();
+            if elapsed < LOADING_DELAY {
+                None
+            } else if self.motion {
+                Some(((elapsed.as_secs_f64() / 0.12) as usize) % SPINNER.len() + 1)
+            } else {
+                Some(0)
+            }
+        });
+        let overlay_active = self.help_open
+            || self.corrupt_open
+            || self.worktrees_open
+            || self.project_picker_open
+            || self.stop_target.is_some();
+        let has_working = self.motion
+            && !self.history_view
+            && !overlay_active
+            && self.sessions.iter().any(|rec| {
+                str_val(rec, "status") == "working"
+                    && rec.get("expired").and_then(|v| v.as_bool()) != Some(true)
+            });
+        let working_frame = has_working.then(|| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            ((secs / 0.18) as usize) % SPINNER.len()
+        });
+        (busy_frame, working_frame)
     }
 
     pub fn busy_label(&self) -> String {
@@ -1611,10 +1728,53 @@ impl DashboardApp {
         }
 
         if self.worktrees_open {
+            if let Some(confirm) = self.worktrees_confirm.clone() {
+                match code {
+                    KeyCode::Esc | KeyCode::Char('n' | 'q') => {
+                        self.worktrees_confirm = None;
+                    }
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        if self.pending.is_some() {
+                            return true;
+                        }
+                        self.worktrees_confirm = None;
+                        self.action_error.clear();
+                        let targets: Vec<ResidualWorktree> = match confirm {
+                            WorktreeConfirmMode::One(target) => vec![*target],
+                            WorktreeConfirmMode::All => self
+                                .residual_worktrees
+                                .iter()
+                                .filter(|w| w.status == "reclaimable")
+                                .cloned()
+                                .collect(),
+                        };
+                        self.start_job(JobKind::ReclaimWorktrees, move || {
+                            let (reclaimed, skipped, errors) =
+                                reclaim_worktrees_locked(&targets, false);
+                            if let Some(first) = errors.first() {
+                                return Err(format!("{}: {}", first.worktree, first.error));
+                            }
+                            if reclaimed.is_empty()
+                                && let Some(skip) = skipped.first()
+                            {
+                                return Err(format!("skipped {}: {}", skip.branch, skip.reason));
+                            }
+                            Ok(JobPayload::Reclaimed {
+                                reclaimed: reclaimed.len(),
+                                skipped: skipped.len(),
+                            })
+                        });
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+
             let len = self.residual_worktrees.len();
             match code {
                 KeyCode::Esc | KeyCode::Char('q' | 'w') => {
                     self.worktrees_open = false;
+                    self.worktrees_confirm = None;
                 }
                 KeyCode::Down | KeyCode::Char('j') if len > 0 => {
                     self.worktrees_selected = (self.worktrees_selected + 1).min(len - 1);
@@ -1637,13 +1797,43 @@ impl DashboardApp {
                     let label = item.status_label.clone();
                     self.action_error.clear();
                     self.start_job(JobKind::Copy, move || {
-                        copy_text(&cmd)?;
-                        Ok(JobPayload::Copied(if is_cleanup {
-                            cmd
-                        } else {
-                            format!("inspect ({label}): {cmd}")
-                        }))
+                        let osc52 = copy_for_tui(&cmd)?;
+                        Ok(JobPayload::Copied {
+                            label: if is_cleanup {
+                                cmd
+                            } else {
+                                format!("inspect ({label}): {cmd}")
+                            },
+                            osc52,
+                        })
                     });
+                }
+                KeyCode::Char('x') | KeyCode::Enter if len > 0 && self.pending.is_none() => {
+                    let item =
+                        self.residual_worktrees[self.worktrees_selected.min(len - 1)].clone();
+                    if item.status == "reclaimable" {
+                        self.action_error.clear();
+                        self.worktrees_confirm = Some(WorktreeConfirmMode::One(Box::new(item)));
+                    } else {
+                        self.action_error = format!(
+                            "Cannot reclaim {} ({}) automatically; inspect first",
+                            item.branch, item.status_label
+                        );
+                    }
+                }
+                KeyCode::Char('X') if len > 0 && self.pending.is_none() => {
+                    let reclaimable_count = self
+                        .residual_worktrees
+                        .iter()
+                        .filter(|w| w.status == "reclaimable")
+                        .count();
+                    if reclaimable_count > 0 {
+                        self.action_error.clear();
+                        self.worktrees_confirm = Some(WorktreeConfirmMode::All);
+                    } else {
+                        self.action_error =
+                            "No reclaimable (merged and clean) worktrees to prune".to_string();
+                    }
                 }
                 KeyCode::Char('o') if len > 0 => {
                     let item = &self.residual_worktrees[self.worktrees_selected.min(len - 1)];
@@ -1824,7 +2014,10 @@ impl DashboardApp {
                     return true;
                 }
                 if let Some(ref p) = self.pending
-                    && matches!(p.kind, JobKind::Finish | JobKind::Quarantine)
+                    && matches!(
+                        p.kind,
+                        JobKind::Finish | JobKind::Quarantine | JobKind::ReclaimWorktrees
+                    )
                 {
                     self.set_message("Writing ledger; wait for operation to complete");
                     return true;
@@ -1843,6 +2036,7 @@ impl DashboardApp {
             KeyCode::Char('w') => {
                 if !self.residual_worktrees.is_empty() {
                     self.worktrees_open = true;
+                    self.worktrees_confirm = None;
                     self.worktrees_selected = self
                         .worktrees_selected
                         .min(self.residual_worktrees.len() - 1);
@@ -1900,8 +2094,8 @@ impl DashboardApp {
                         Ok(argv) => {
                             let cmd = format_resume_command(str_val(rec, "worktree"), &argv);
                             self.start_job(JobKind::Copy, move || {
-                                copy_text(&cmd)?;
-                                Ok(JobPayload::Copied(cmd))
+                                let osc52 = copy_for_tui(&cmd)?;
+                                Ok(JobPayload::Copied { label: cmd, osc52 })
                             });
                         }
                         Err(err) => self.action_error = format!("Copy failed: {err}"),
