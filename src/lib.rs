@@ -3,6 +3,7 @@ pub mod engine;
 pub mod error;
 pub mod format;
 pub mod git;
+pub mod i18n;
 pub mod integrations;
 pub mod model;
 pub mod osc7577;

@@ -1,3 +1,4 @@
+use crate::i18n::LangSetting;
 use crate::model::record::{
     ActiveStatus, DEFAULT_HISTORY_LIMIT, DEFAULT_LEASE_MINUTES, FinishResult,
 };
@@ -120,6 +121,27 @@ impl CorruptLocationChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LangChoice {
+    Auto,
+    En,
+    Zh,
+}
+
+impl LangChoice {
+    pub fn into_lang_setting(self) -> LangSetting {
+        match self {
+            Self::Auto => LangSetting::Auto,
+            Self::En => LangSetting::En,
+            Self::Zh => LangSetting::Zh,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.into_lang_setting().as_str()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// List active sessions (and optional repository state or archived history)
@@ -199,6 +221,10 @@ pub enum Commands {
         /// Lock dashboard to the current repository only
         #[arg(long)]
         single: bool,
+
+        /// Dashboard UI language (auto, en, or zh)
+        #[arg(long, value_enum)]
+        lang: Option<LangChoice>,
     },
 
     /// Recover interrupted archives and abandon expired sessions

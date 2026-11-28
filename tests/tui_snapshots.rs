@@ -1,12 +1,19 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::fs;
+use tempfile::TempDir;
 
-use agent_coord::registry::{ProjectSummary, ResidualWorktree};
+use agent_coord::i18n::{
+    Lang, LangSetting, LangSource, VERSION, detect_system_lang_from, resolve_dashboard_lang_from,
+};
+use agent_coord::registry::{
+    ProjectSummary, ResidualWorktree, load_preferences, save_language_preference,
+};
 use agent_coord::store::CorruptEntry;
-use agent_coord::tui::app::{CachedProjectData, DashboardApp, PaneFocus};
+use agent_coord::tui::app::{CachedProjectData, DashboardApp, MouseAction, PaneFocus};
 use agent_coord::tui::view;
 
 fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
@@ -14,8 +21,12 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     let mut lines = Vec::new();
     for y in 0..buf.area.height {
         let mut line = String::new();
-        for x in 0..buf.area.width {
-            line.push_str(buf[(x, y)].symbol());
+        let mut x = 0u16;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            line.push_str(sym);
+            let step = agent_coord::tui::app::text_width(sym).max(1) as u16;
+            x = x.saturating_add(step);
         }
         lines.push(line.trim_end().to_string());
     }
@@ -194,4 +205,239 @@ fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
     assert_eq!(app.focus, PaneFocus::Detail);
     assert!(app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
     assert_eq!(app.focus, PaneFocus::Projects);
+}
+
+#[test]
+fn version_visibility_and_live_chinese_english_switching() {
+    let mut app = sample_app();
+    let ver_tag = format!("v{VERSION}");
+
+    // 1. Wide layout (>= 80 cols) shows version in header without cluttering it with a language button
+    let mut wide_term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let wide_en = buffer_text(&wide_term);
+    assert!(wide_en.contains(&format!("COORD {ver_tag}")));
+    assert!(!wide_en.contains("L 中文"));
+    assert!(!wide_en.contains("L EN"));
+
+    // 2. Narrow layout (< 80 cols) hides version in header to save space, while help still shows it
+    let mut narrow_term = Terminal::new(TestBackend::new(72, 24)).unwrap();
+    narrow_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let narrow_en = buffer_text(&narrow_term);
+    assert!(narrow_en.contains("COORD ·"));
+    assert!(!narrow_en.contains(&ver_tag));
+
+    // 3. Help overlay renders two-column cheat sheet on wide screens and scrollable single-column on narrow screens
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
+    assert!(app.help_open);
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let help_en = buffer_text(&wide_term);
+    assert!(help_en.contains(&format!("Help · coord {ver_tag}")));
+    assert!(help_en.contains("Navigation & Projects"));
+    assert!(help_en.contains("Actions & Settings"));
+    assert!(help_en.contains("[English]"));
+    assert!(help_en.contains("[On]"));
+
+    // Narrow help overlay keeps version title and supports scrolling
+    let mut short_narrow_term = Terminal::new(TestBackend::new(72, 14)).unwrap();
+    short_narrow_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let narrow_help = buffer_text(&short_narrow_term);
+    assert!(narrow_help.contains(&format!("Help · coord {ver_tag}")));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)));
+    assert_eq!(app.help_offset, 1);
+
+    // Pressing 'm' and 'L' inside Help updates badges and switches to Chinese live
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+    assert!(!app.motion);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
+    assert_eq!(app.lang, Lang::Zh);
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let help_zh = buffer_text(&wide_term);
+    assert!(help_zh.contains(&format!("帮助 · coord {ver_tag}")));
+    assert!(help_zh.contains("导航与项目"));
+    assert!(help_zh.contains("操作与设置"));
+    assert!(help_zh.contains("界面语言"));
+    assert!(help_zh.contains("[中文]"));
+    assert!(help_zh.contains("[关]"));
+
+    // Clicking the 'L' row inside Help toggles back to English, then 'L' switches back to Chinese
+    let lang_region = app
+        .mouse_regions
+        .iter()
+        .find(|r| matches!(r.action, MouseAction::TriggerKey(KeyCode::Char('L'))))
+        .expect("help language row mouse region")
+        .clone();
+    assert!(app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: lang_region.x,
+        row: lang_region.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.lang, Lang::En);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
+    assert_eq!(app.lang, Lang::Zh);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 4. Main dashboard, modals, and details render in Chinese (without header language button)
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let wide_zh = buffer_text(&wide_term);
+    assert!(wide_zh.contains(&format!("COORD {ver_tag}")));
+    assert!(wide_zh.contains("[活跃 1]"));
+    assert!(wide_zh.contains("历史 1"));
+    assert!(wide_zh.contains("工作树 1"));
+    assert!(!wide_zh.contains("L EN"));
+    assert!(wide_zh.contains("? 帮助"));
+    assert!(wide_zh.contains("q 退出"));
+    assert!(wide_zh.contains("会话 · 全部"));
+    assert!(wide_zh.contains("写入范围"));
+    assert!(wide_zh.contains("工作区与时间"));
+    assert!(wide_zh.contains("会话信息"));
+
+    // Typing 'L' inside filter input appends literal 'L' instead of toggling language
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
+    assert_eq!(app.lang, Lang::Zh);
+    assert_eq!(app.filter_text, "L");
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // Modals in Chinese
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&wide_term).contains("残留工作树（1）"));
+    assert!(buffer_text(&wide_term).contains("可回收"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&wide_term).contains("损坏的账本记录（1）"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)));
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&wide_term).contains("切换项目"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&wide_term).contains("放弃活跃租约？"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+}
+
+#[test]
+fn language_resolution_precedence_and_local_preferences_persistence() {
+    // System locale detection respects POSIX LC_ALL > LC_MESSAGES > LANG > LANGUAGE
+    assert_eq!(
+        detect_system_lang_from(Some("C"), None, Some("zh_CN.UTF-8"), None),
+        Lang::En
+    );
+    assert_eq!(
+        detect_system_lang_from(None, Some("zh_TW.UTF-8"), Some("en_US.UTF-8"), None),
+        Lang::Zh
+    );
+    assert_eq!(
+        detect_system_lang_from(None, None, None, Some("zh_CN:en_US")),
+        Lang::Zh
+    );
+
+    // Resolution precedence: CLI > COORD_LANG > non-auto config > saved preference > system locale
+    let from_cli = resolve_dashboard_lang_from(
+        Some(LangSetting::En),
+        Some("zh"),
+        Some(LangSetting::Zh),
+        Some(Lang::Zh),
+        Lang::Zh,
+    );
+    assert_eq!(from_cli.lang, Lang::En);
+    assert_eq!(from_cli.source, LangSource::CliFlag);
+
+    let from_env = resolve_dashboard_lang_from(
+        None,
+        Some("zh-CN"),
+        Some(LangSetting::En),
+        Some(Lang::En),
+        Lang::En,
+    );
+    assert_eq!(from_env.lang, Lang::Zh);
+    assert_eq!(from_env.source, LangSource::EnvVar);
+
+    let from_config = resolve_dashboard_lang_from(
+        None,
+        Some("invalid"),
+        Some(LangSetting::Zh),
+        Some(Lang::En),
+        Lang::En,
+    );
+    assert_eq!(from_config.lang, Lang::Zh);
+    assert_eq!(from_config.source, LangSource::Config);
+    assert!(from_config.warning.is_some());
+
+    // config.toml `language = "auto"` must allow saved local preferences to take effect
+    let from_pref = resolve_dashboard_lang_from(
+        None,
+        None,
+        Some(LangSetting::Auto),
+        Some(Lang::Zh),
+        Lang::En,
+    );
+    assert_eq!(from_pref.lang, Lang::Zh);
+    assert_eq!(from_pref.source, LangSource::SavedPreference);
+
+    let from_sys = resolve_dashboard_lang_from(None, None, None, None, Lang::Zh);
+    assert_eq!(from_sys.lang, Lang::Zh);
+    assert_eq!(from_sys.source, LangSource::SystemLocale);
+
+    // Local preferences file is never created on read, persists atomically on toggle,
+    // and is not mutated when language is overridden by CLI/env/config.
+    let tmp = TempDir::new().unwrap();
+    let pref_path = tmp.path().join("state").join("preferences.json");
+
+    let (empty_prefs, warn) = load_preferences(Some(&pref_path));
+    assert_eq!(empty_prefs.language, None);
+    assert!(warn.is_none());
+    assert!(!pref_path.exists());
+
+    // Overridden session toggles in-memory only and does not write preferences.json
+    let mut overridden_app = DashboardApp::with_language(
+        None,
+        true,
+        None,
+        None,
+        Lang::En,
+        Some(LangSource::Config),
+        Some(pref_path.clone()),
+        Vec::new(),
+    );
+    overridden_app.toggle_language();
+    assert_eq!(overridden_app.lang, Lang::Zh);
+    assert!(overridden_app.action_message.contains("config.toml"));
+    assert!(!pref_path.exists());
+
+    // Normal session persists toggle to preferences.json
+    let mut app = DashboardApp::with_language(
+        None,
+        true,
+        None,
+        None,
+        Lang::En,
+        None,
+        Some(pref_path.clone()),
+        Vec::new(),
+    );
+    app.toggle_language();
+    assert_eq!(app.lang, Lang::Zh);
+    assert!(pref_path.exists());
+    let (reloaded, warn2) = load_preferences(Some(&pref_path));
+    assert!(warn2.is_none());
+    assert_eq!(reloaded.language, Some(Lang::Zh));
+
+    // Saving preserves valid schema and handles toggling back to English
+    save_language_preference(Lang::En, Some(&pref_path)).unwrap();
+    let (reloaded_en, _) = load_preferences(Some(&pref_path));
+    assert_eq!(reloaded_en.language, Some(Lang::En));
+
+    // Corrupt preferences file surfaces a warning rather than failing
+    fs::write(&pref_path, "{corrupt json").unwrap();
+    let (corrupt_prefs, corrupt_warn) = load_preferences(Some(&pref_path));
+    assert_eq!(corrupt_prefs.language, None);
+    assert!(corrupt_warn.is_some());
 }

@@ -1,9 +1,10 @@
+use crate::i18n;
 use crate::path_util::short_path;
-use crate::time_util::{format_duration, local_day_and_time, utc_now};
+use crate::time_util::{format_duration_for, local_day_and_time_for, utc_now};
 use crate::tui::app::{
     CorruptConfirmMode, DashboardApp, HistoryFilter, MouseAction, MouseRegion, PaneFocus,
     ProjectListEntry, SIDEBAR_MIN_WIDTH, SPINNER, StyledLine, WorktreeConfirmMode,
-    build_detail_lines, ellipsis, text_width, wrap_lines,
+    build_detail_lines_for, ellipsis, text_width, wrap_lines,
 };
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -164,6 +165,318 @@ fn project_badge(item: &ProjectListEntry) -> (String, &'static str) {
     (parts.join(" "), color_key)
 }
 
+fn dim_backdrop(buf: &mut Buffer, no_color: bool) {
+    let dim_style = style_for("muted", no_color);
+    for cell in &mut buf.content {
+        cell.fg = dim_style.fg.unwrap_or(Color::Reset);
+        cell.bg = Color::Reset;
+        cell.modifier = dim_style.add_modifier;
+    }
+}
+
+fn clear_modal_rect(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, no_color: bool) {
+    let dim_style = style_for("muted", no_color);
+    let max_y = (y + h).min(buf.area.height);
+    let max_x = (x + w).min(buf.area.width);
+    for row in y..max_y {
+        // Avoid leaving a broken trailing half of a wide glyph on the left border.
+        if x > 0 && text_width(buf[(x - 1, row)].symbol()) > 1 {
+            buf[(x - 1, row)].set_symbol(" ").set_style(dim_style);
+        }
+        for col in x..max_x {
+            buf[(col, row)].reset();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_help_entry(
+    buf: &mut Buffer,
+    row: u16,
+    x: u16,
+    col_w: u16,
+    key_w: u16,
+    entry: &i18n::HelpEntry,
+    no_color: bool,
+    mouse_regions: &mut Vec<MouseRegion>,
+    area_w: u16,
+    area_h: u16,
+) {
+    let key_span = key_w.min(col_w);
+    put_str(
+        buf,
+        row,
+        x,
+        entry.key,
+        style_for("title", no_color),
+        key_span,
+    );
+    let desc_x = x + key_w + 2;
+    let desc_avail = (x + col_w).saturating_sub(desc_x);
+    if desc_avail > 0 {
+        if let Some(badge) = entry.badge {
+            let badge_w = text_width(badge) as u16;
+            if desc_avail > badge_w + 2 {
+                let text_span = desc_avail.saturating_sub(badge_w + 1);
+                put_str(buf, row, desc_x, entry.desc, Style::default(), text_span);
+                let badge_style = if entry.badge_active {
+                    style_for("completed", no_color).add_modifier(Modifier::BOLD)
+                } else {
+                    style_for("muted", no_color)
+                };
+                put_str(buf, row, x + col_w - badge_w, badge, badge_style, badge_w);
+            } else {
+                put_str(
+                    buf,
+                    row,
+                    desc_x,
+                    &format!("{} {badge}", entry.desc),
+                    Style::default(),
+                    desc_avail,
+                );
+            }
+        } else {
+            put_str(buf, row, desc_x, entry.desc, Style::default(), desc_avail);
+        }
+    }
+    if let Some(ch) = entry.click_key {
+        mouse_regions.push(MouseRegion {
+            x,
+            y: row,
+            right: (x + col_w).min(area_w),
+            bottom: (row + 1).min(area_h),
+            action: MouseAction::TriggerKey(KeyCode::Char(ch)),
+        });
+    }
+}
+
+fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
+    let area = buf.area;
+    let width = area.width;
+    let height = area.height;
+    let lang = app.lang;
+
+    dim_backdrop(buf, no_color);
+    app.mouse_regions.clear();
+
+    let (left_sec, right_sec) = i18n::help_sections(app.global_mode, app.motion, lang);
+    let title = i18n::help_modal_title(lang);
+    let mouse_note = i18n::help_mouse_note(lang);
+    let two_col = width >= 88 && height >= 16;
+
+    if two_col {
+        let rows_count = left_sec.entries.len().max(right_sec.entries.len());
+        let top_pad: u16 = if height >= 18 { 1 } else { 0 };
+        let box_w: u16 = (width.saturating_sub(4)).min(84);
+        let box_h: u16 = (top_pad + 1 + rows_count as u16 + 4).min(height.saturating_sub(2));
+        let x = (width - box_w) / 2;
+        let top = (height - box_h) / 2;
+
+        clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+        draw_frame_box(
+            buf,
+            x,
+            top,
+            box_w,
+            box_h,
+            &title,
+            true,
+            true,
+            i18n::help_footer_hint(false, lang),
+            no_color,
+        );
+
+        let inner_x = x + 3;
+        let inner_w = box_w.saturating_sub(6);
+        let left_w = (inner_w.saturating_sub(5)) * 53 / 100;
+        let div_x = inner_x + left_w + 2;
+        let right_x = div_x + 3;
+        let right_w = (inner_x + inner_w).saturating_sub(right_x);
+
+        let heading_y = top + 1 + top_pad;
+        put_str(
+            buf,
+            heading_y,
+            inner_x,
+            left_sec.title,
+            style_for("heading", no_color),
+            left_w,
+        );
+        put_str(buf, heading_y, div_x, "│", style_for("border", no_color), 1);
+        put_str(
+            buf,
+            heading_y,
+            right_x,
+            right_sec.title,
+            style_for("heading", no_color),
+            right_w,
+        );
+
+        let items_top = heading_y + 1;
+        let max_item_y = top + box_h - 3;
+        for idx in 0..rows_count {
+            let row = items_top + idx as u16;
+            if row >= max_item_y {
+                break;
+            }
+            put_str(buf, row, div_x, "│", style_for("border", no_color), 1);
+            if let Some(item) = left_sec.entries.get(idx) {
+                draw_help_entry(
+                    buf,
+                    row,
+                    inner_x,
+                    left_w,
+                    12,
+                    item,
+                    no_color,
+                    &mut app.mouse_regions,
+                    width,
+                    height,
+                );
+            }
+            if let Some(item) = right_sec.entries.get(idx) {
+                draw_help_entry(
+                    buf,
+                    row,
+                    right_x,
+                    right_w,
+                    7,
+                    item,
+                    no_color,
+                    &mut app.mouse_regions,
+                    width,
+                    height,
+                );
+            }
+        }
+
+        let sep_y = top + box_h - 3;
+        put_str(
+            buf,
+            sep_y,
+            inner_x,
+            &"─".repeat(inner_w as usize),
+            style_for("border", no_color),
+            inner_w,
+        );
+        put_str(
+            buf,
+            sep_y + 1,
+            inner_x,
+            mouse_note,
+            style_for("muted", no_color),
+            inner_w,
+        );
+        app.help_offset = 0;
+        return;
+    }
+
+    // Narrow / short single-column scrollable layout
+    enum HelpRow<'a> {
+        Heading(&'a str),
+        Entry(&'a i18n::HelpEntry),
+        Blank,
+        Divider,
+        Note(&'a str),
+    }
+    let mut rows: Vec<HelpRow<'_>> = Vec::new();
+    rows.push(HelpRow::Heading(left_sec.title));
+    for item in &left_sec.entries {
+        rows.push(HelpRow::Entry(item));
+    }
+    rows.push(HelpRow::Blank);
+    rows.push(HelpRow::Heading(right_sec.title));
+    for item in &right_sec.entries {
+        rows.push(HelpRow::Entry(item));
+    }
+    rows.push(HelpRow::Divider);
+    rows.push(HelpRow::Note(mouse_note));
+
+    let box_w: u16 = (width.saturating_sub(2)).min(64);
+    let box_h: u16 = (height.saturating_sub(2)).min(rows.len() as u16 + 2);
+    let x = (width - box_w) / 2;
+    let top = (height - box_h) / 2;
+    let cap = (box_h.saturating_sub(2)).max(1) as usize;
+    let scrollable = rows.len() > cap;
+    app.help_offset = app.help_offset.min(rows.len().saturating_sub(cap));
+
+    clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+    draw_frame_box(
+        buf,
+        x,
+        top,
+        box_w,
+        box_h,
+        &title,
+        true,
+        true,
+        i18n::help_footer_hint(scrollable, lang),
+        no_color,
+    );
+    app.mouse_regions.push(MouseRegion {
+        x,
+        y: top,
+        right: (x + box_w).min(width),
+        bottom: (top + box_h).min(height),
+        action: MouseAction::ScrollHelp,
+    });
+
+    let inner_x = x + 2;
+    let inner_w = box_w.saturating_sub(4);
+    for (idx, row_item) in rows.iter().skip(app.help_offset).take(cap).enumerate() {
+        let y = top + 1 + idx as u16;
+        match row_item {
+            HelpRow::Heading(heading) => {
+                put_str(
+                    buf,
+                    y,
+                    inner_x,
+                    heading,
+                    style_for("heading", no_color),
+                    inner_w,
+                );
+            }
+            HelpRow::Entry(entry) => {
+                draw_help_entry(
+                    buf,
+                    y,
+                    inner_x,
+                    inner_w,
+                    12,
+                    entry,
+                    no_color,
+                    &mut app.mouse_regions,
+                    width,
+                    height,
+                );
+            }
+            HelpRow::Blank => {}
+            HelpRow::Divider => {
+                put_str(
+                    buf,
+                    y,
+                    inner_x,
+                    &"─".repeat(inner_w as usize),
+                    style_for("border", no_color),
+                    inner_w,
+                );
+            }
+            HelpRow::Note(note) => {
+                put_str(buf, y, inner_x, note, style_for("muted", no_color), inner_w);
+            }
+        }
+    }
+    draw_scrollbar(
+        buf,
+        x + box_w - 1,
+        top + 1,
+        cap as u16,
+        rows.len(),
+        app.help_offset,
+        no_color,
+    );
+}
+
 fn str_v<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("")
 }
@@ -173,6 +486,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
     let width = area.width;
     let height = area.height;
     let no_color = std::env::var_os("NO_COLOR").is_some();
+    let lang = app.lang;
     let buf = frame.buffer_mut();
     app.mouse_regions.clear();
 
@@ -195,7 +509,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             0,
             0,
-            "COORD: min 40x12 cols/rows",
+            i18n::min_size_title(lang),
             Style::default(),
             width,
         );
@@ -203,7 +517,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             2,
             0,
-            "Resize window; q to quit",
+            i18n::min_size_hint(lang),
             style_for("muted", no_color),
             width,
         );
@@ -223,7 +537,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             top,
             box_w,
             box_h,
-            "Abandon Active Lease?",
+            i18n::stop_modal_title(lang),
             true,
             false,
             "",
@@ -231,15 +545,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         );
         let mut lines = Vec::new();
         if show_proj {
-            lines.push(format!("Project: {proj}"));
+            lines.push(i18n::stop_modal_project(proj, lang));
         }
         lines.push(str_v(target, "task").to_string());
         lines.push(str_v(target, "session_id").to_string());
-        lines.push("Releases coordination scopes and archives as abandoned.".to_string());
-        lines.push("Does NOT terminate agent processes or delete worktrees/files.".to_string());
+        lines.push(i18n::stop_modal_desc_1(lang).to_string());
+        lines.push(i18n::stop_modal_desc_2(lang).to_string());
         lines.push(String::new());
         lines.push(String::new());
-        lines.push("Tab / ←→ choose · Enter confirm · y abandon · Esc cancel".to_string());
+        lines.push(i18n::stop_modal_keys(lang).to_string());
         for (idx, line) in lines.iter().enumerate() {
             put_str(
                 buf,
@@ -251,43 +565,38 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             );
         }
         let btn_row = top + if show_proj { 7 } else { 6 };
-        let cancel_lbl = if app.stop_confirmed {
-            " Cancel "
-        } else {
-            "[Cancel]"
-        };
-        let confirm_lbl = if app.stop_confirmed {
-            "[Abandon]"
-        } else {
-            " Abandon "
-        };
+        let cancel_lbl = i18n::stop_modal_cancel_btn(app.stop_confirmed, lang);
+        let confirm_lbl = i18n::stop_modal_confirm_btn(app.stop_confirmed, lang);
+        let cancel_w = text_width(cancel_lbl) as u16;
+        let confirm_w = text_width(confirm_lbl) as u16;
+        let confirm_x = x + 2 + cancel_w + 4;
         put_str(
             buf,
             btn_row,
             x + 2,
             cancel_lbl,
             style_for("muted", no_color),
-            cancel_lbl.len() as u16,
+            cancel_w,
         );
         push_region!(
             x + 2,
             btn_row,
-            cancel_lbl.len() as u16,
+            cancel_w,
             1,
             MouseAction::TriggerKey(KeyCode::Char('n')),
         );
         put_str(
             buf,
             btn_row,
-            x + 14,
+            confirm_x,
             confirm_lbl,
             style_for("blocked", no_color),
-            confirm_lbl.len() as u16,
+            confirm_w,
         );
         push_region!(
-            x + 14,
+            confirm_x,
             btn_row,
-            confirm_lbl.len() as u16,
+            confirm_w,
             1,
             MouseAction::TriggerKey(KeyCode::Char('y')),
         );
@@ -306,7 +615,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             top,
             box_w,
             box_h,
-            "Switch Project",
+            i18n::picker_modal_title(lang),
             true,
             true,
             "",
@@ -317,7 +626,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             top + 1,
             x + 2,
-            &format!("Search: {}_", app.project_picker_query),
+            &i18n::picker_search_line(&app.project_picker_query, lang),
             style_for("title", no_color),
             inner_w,
         );
@@ -342,7 +651,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             let path_str = if !item.repo_root.is_empty() {
                 format!("  {}", short_path(&item.repo_root))
             } else {
-                format!("  ({} projects)", app.projects.len())
+                i18n::picker_projects_count(app.projects.len(), lang)
             };
             let left_label = format!("{prefix}{pin}{}", item.name);
             let row_style = if is_sel {
@@ -391,7 +700,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 buf,
                 list_top,
                 x + 2,
-                "No matching projects",
+                i18n::picker_empty(lang),
                 style_for("muted", no_color),
                 inner_w,
             );
@@ -400,7 +709,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             top + box_h - 2,
             x + 2,
-            "Type to filter · ↑↓ select · Enter switch · Esc close",
+            i18n::picker_footer(lang),
             style_for("muted", no_color),
             inner_w,
         );
@@ -419,7 +728,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             top,
             box_w,
             box_h,
-            &format!("Residual Worktrees ({})", items.len()),
+            &i18n::worktrees_modal_title(items.len(), lang),
             true,
             true,
             "",
@@ -445,10 +754,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             } else {
                 String::new()
             };
-            let title = format!(
-                "{prefix}{proj}{} ({}){task_part}",
-                item.branch, item.status_label
-            );
+            let status_lbl = i18n::worktree_status_label(item, lang);
+            let title = format!("{prefix}{proj}{} ({status_lbl}){task_part}", item.branch);
             let status_color = match item.status.as_str() {
                 "reclaimable" => "completed",
                 "dirty" => "blocked",
@@ -490,16 +797,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 WorktreeConfirmMode::One(target) => target.branch.clone(),
                 WorktreeConfirmMode::All => {
                     let count = items.iter().filter(|w| w.status == "reclaimable").count();
-                    format!("all {count} reclaimable worktree(s)")
+                    i18n::worktrees_confirm_all_label(count, lang)
                 }
             };
             put_str(
                 buf,
                 top + box_h - 3,
                 x + 2,
-                &format!(
-                    "Reclaim {label} (non-forced git worktree remove + branch -d)? y/Enter confirm · n/Esc cancel"
-                ),
+                &i18n::worktrees_confirm_prompt(&label, lang),
                 style_for("blocked", no_color).add_modifier(Modifier::BOLD),
                 inner_w,
             );
@@ -513,7 +818,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 (&app.action_message as &str, style_for("muted", no_color))
             } else {
                 (
-                    "Safety: x/X reclaims merged clean worktrees only (never --force or -D)",
+                    i18n::worktrees_safety_note(lang),
                     style_for("muted", no_color),
                 )
             };
@@ -530,7 +835,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             top + box_h - 2,
             x + 2,
-            "↑↓ select · x reclaim · X reclaim all · c copy cmd · o open shell · r refresh · Esc back",
+            i18n::worktrees_footer(lang),
             style_for("muted", no_color),
             inner_w,
         );
@@ -549,7 +854,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             top,
             box_w,
             box_h,
-            &format!("Corrupt Ledger Records ({})", items.len()),
+            &i18n::corrupt_modal_title(items.len(), lang),
             true,
             true,
             "",
@@ -563,11 +868,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         let offset = (selected_idx + 1).saturating_sub(capacity);
         let mut row = top + 1;
         for (i, item) in items.iter().enumerate().skip(offset).take(capacity) {
-            let loc = if item.location.as_deref() == Some("history") {
-                "history"
-            } else {
-                "active"
-            };
+            let is_history = item.location.as_deref() == Some("history");
             let ignored = app
                 .ignored_corrupt
                 .contains(&DashboardApp::corrupt_key(item));
@@ -581,12 +882,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             } else {
                 String::new()
             };
-            let badge = if loc == "history" {
-                "[history]"
+            let badge = i18n::corrupt_loc_badge(is_history, lang);
+            let tag = if ignored {
+                i18n::corrupt_muted_tag(lang)
             } else {
-                "[active] "
+                ""
             };
-            let tag = if ignored { " (muted)" } else { "" };
             let title_line = format!("{prefix}{proj}{badge} {}{tag}", item.file);
             let style = if is_sel {
                 style_for("selected", no_color)
@@ -612,15 +913,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         if let Some(ref confirm) = app.corrupt_confirm {
             let label = match confirm {
                 CorruptConfirmMode::One(target) => target.file.clone(),
-                CorruptConfirmMode::All => format!("all {} record(s)", items.len()),
+                CorruptConfirmMode::All => i18n::corrupt_confirm_all_label(items.len(), lang),
             };
             put_str(
                 buf,
                 top + box_h - 3,
                 x + 2,
-                &format!(
-                    "Move {label} to corrupt/? (preserves original file) y confirm · n/Esc cancel"
-                ),
+                &i18n::corrupt_confirm_prompt(&label, lang),
                 style_for("blocked", no_color).add_modifier(Modifier::BOLD),
                 inner_w,
             );
@@ -629,7 +928,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 buf,
                 top + box_h - 3,
                 x + 2,
-                "Quarantined files move to .agent-coordination/corrupt/ with .meta.json diagnostics",
+                i18n::corrupt_info_note(lang),
                 style_for("muted", no_color),
                 inner_w,
             );
@@ -638,109 +937,63 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             buf,
             top + box_h - 2,
             x + 2,
-            "↑↓ select · i mute/unmute · I mute history · x quarantine · X quarantine all · Esc back",
+            i18n::corrupt_footer(lang),
             style_for("muted", no_color),
             inner_w,
         );
         return;
     }
 
-    if app.help_open {
-        let mut help_lines = vec![
-            "Keyboard & Mouse Shortcuts · ? / Esc to close",
-            "j / k or ↓ / ↑  Select project / session / scroll detail",
-            "h / l           Switch Active / History view",
-            "/               Filter by keyword (project/task/summary/scopes)",
-            "f / a           History: cycle result filter / load all",
-            "Tab / Shift+Tab Cycle pane focus",
-            "Home / End      Jump to first / last session",
-            "PgDn / PgUp     Scroll detail by 5 lines",
-        ];
-        if app.global_mode {
-            help_lines.push("[ / ] / 0-9     Step projects / jump to project");
-            help_lines.push("p               Open fuzzy project picker");
-        }
-        help_lines.extend_from_slice(&[
-            "c               Copy native agent resume command",
-            "o / g           Open worktree shell / resume agent in terminal",
-            "w / !           Inspect/reclaim residual worktrees / corrupt records",
-            "x               Abandon selected active lease (with confirm)",
-            "r / m           Refresh now / toggle spinner motion",
-            "q / Esc         Quit dashboard / close active overlay",
-            "Mouse: click tabs, projects, rows, or buttons; wheel scrolls",
-        ]);
-        let x = width.saturating_sub(66) / 2;
-        let top = height.saturating_sub(help_lines.len() as u16 + 2) / 2;
-        for (idx, line) in help_lines.iter().enumerate() {
-            let row = top + idx as u16;
-            if row >= height - 1 {
-                break;
-            }
-            let s = if idx == 0 {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            put_str(buf, row, x, line, s, width - x);
-        }
-        let close_row = (top + help_lines.len() as u16 + 1).min(height - 1);
-        let close_lbl = "[Back to Dashboard] ? / Esc";
-        put_str(
-            buf,
-            close_row,
-            x,
-            close_lbl,
-            style_for("muted", no_color),
-            close_lbl.len() as u16,
-        );
-        push_region!(
-            x,
-            close_row,
-            close_lbl.len() as u16,
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('?')),
-        );
-        return;
-    }
-
     // Header row
+    let quit_lbl = i18n::header_quit(lang);
+    let help_lbl = i18n::header_help(lang);
+    let quit_w = text_width(quit_lbl) as u16;
+    let help_w = text_width(help_lbl) as u16;
+    let quit_x = width.saturating_sub(quit_w + 1);
+    let help_x = quit_x.saturating_sub(help_w + 2);
+    let controls_left = help_x;
+
     let busy = app.busy_label();
-    let status_w: u16 = if width >= 100 { 20 } else { 12 };
-    let status_x = width.saturating_sub(18 + status_w);
     let status_text = if !busy.is_empty() {
         busy.clone()
     } else if width >= 100 {
-        format!("Updated {}", app.updated)
+        i18n::header_updated(&app.updated, lang)
     } else {
         String::new()
     };
-    put_str(
-        buf,
-        0,
-        status_x,
-        &status_text,
-        style_for("muted", no_color),
-        status_w,
-    );
+    let status_w: u16 = if status_text.is_empty() {
+        0
+    } else {
+        (text_width(&status_text) as u16).min(20)
+    };
+    let status_x = if status_w > 0 {
+        controls_left.saturating_sub(status_w + 2)
+    } else {
+        controls_left
+    };
+    if status_w > 0 {
+        put_str(
+            buf,
+            0,
+            status_x,
+            &status_text,
+            style_for("muted", no_color),
+            status_w,
+        );
+    }
 
     let active_corrupt = app.visible_corrupt(Some("active"));
     let history_corrupt = app.visible_corrupt(Some("history"));
 
     let history_loaded = app.history_records.len();
-    let history_badge = match app.history_total {
-        None => "History".to_string(),
-        Some(total) if history_loaded < total => format!("History {history_loaded}/{total}"),
-        Some(total) => format!("History {total}"),
-    };
+    let history_badge = i18n::header_history_badge(history_loaded, app.history_total, lang);
     let (tabs, active_tab_text, history_tab_text) = if app.history_view {
         let mut parts = vec![history_badge];
-        match app.history_filter {
-            HistoryFilter::All => {}
-            HistoryFilter::Completed => parts.push("completed".to_string()),
-            HistoryFilter::Unfinished => parts.push("unfinished".to_string()),
+        if let Some(tag) = i18n::header_history_filter_tag(app.history_filter, lang) {
+            parts.push(tag.to_string());
         }
         let h_tab = format!("[{}]", parts.join(" · "));
-        let a_tab = format!("Active {}", app.sessions.len());
+        let a_tab = i18n::header_active_tab(app.sessions.len(), false, lang);
         (format!(" {a_tab}   {h_tab}"), a_tab, h_tab)
     } else {
         let h_tab = if !history_corrupt.is_empty() {
@@ -748,120 +1001,125 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         } else {
             history_badge
         };
-        let a_tab = format!("[Active {}]", app.sessions.len());
+        let a_tab = i18n::header_active_tab(app.sessions.len(), true, lang);
         (format!(" {a_tab}   {h_tab}"), a_tab, h_tab)
     };
     let wt_count = app.residual_worktrees.len();
-    let wt_pill = if wt_count > 0 {
-        format!("   Worktrees {wt_count}")
+    let wt_label = if wt_count > 0 {
+        i18n::header_worktrees_label(wt_count, lang)
     } else {
         String::new()
     };
-    let header_left = format!(" COORD ·{tabs}{wt_pill}");
+    let wt_pill = if wt_count > 0 {
+        format!("   {wt_label}")
+    } else {
+        String::new()
+    };
+    let brand_prefix = i18n::header_brand(width >= 80);
+    let header_left = format!("{brand_prefix}{tabs}{wt_pill}");
+    let left_limit = status_x.saturating_sub(1);
     put_str(
         buf,
         0,
         0,
         &header_left,
         style_for("title", no_color),
-        status_x.saturating_sub(1),
+        left_limit,
     );
 
-    let tab_x = text_width(" COORD · ") as u16;
+    let tab_x = text_width(&brand_prefix) as u16 + 1;
     let active_w = text_width(&active_tab_text) as u16;
-    push_region!(
-        tab_x,
-        0,
-        active_w,
-        1,
-        MouseAction::TriggerKey(KeyCode::Char('h'))
-    );
+    if tab_x < left_limit {
+        push_region!(
+            tab_x,
+            0,
+            active_w.min(left_limit - tab_x),
+            1,
+            MouseAction::TriggerKey(KeyCode::Char('h'))
+        );
+    }
     let history_x = tab_x + active_w + 3;
     let history_w = text_width(&history_tab_text) as u16;
-    push_region!(
-        history_x,
-        0,
-        history_w,
-        1,
-        MouseAction::TriggerKey(KeyCode::Char('l')),
-    );
+    if history_x < left_limit {
+        push_region!(
+            history_x,
+            0,
+            history_w.min(left_limit - history_x),
+            1,
+            MouseAction::TriggerKey(KeyCode::Char('l')),
+        );
+    }
     if wt_count > 0 {
         let wt_x = history_x + history_w + 3;
-        let wt_w = text_width(&format!("Worktrees {wt_count}")) as u16;
-        push_region!(
-            wt_x,
-            0,
-            wt_w,
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('w'))
-        );
+        let wt_w = text_width(&wt_label) as u16;
+        if wt_x < left_limit {
+            push_region!(
+                wt_x,
+                0,
+                wt_w.min(left_limit - wt_x),
+                1,
+                MouseAction::TriggerKey(KeyCode::Char('w'))
+            );
+        }
     }
 
     put_str(
         buf,
         0,
-        width - 16,
-        "? Help",
+        help_x,
+        help_lbl,
         style_for("muted", no_color),
-        6,
+        help_w,
     );
     push_region!(
-        width - 16,
+        help_x,
         0,
-        6,
+        help_w,
         1,
         MouseAction::TriggerKey(KeyCode::Char('?'))
     );
-    put_str(buf, 0, width - 8, "q Quit", style_for("muted", no_color), 6);
-    push_region!(
-        width - 8,
+    put_str(
+        buf,
         0,
-        6,
+        quit_x,
+        quit_lbl,
+        style_for("muted", no_color),
+        quit_w,
+    );
+    push_region!(
+        quit_x,
+        0,
+        quit_w,
         1,
         MouseAction::TriggerKey(KeyCode::Char('q'))
     );
 
     let error_warning = if !app.error.is_empty() && app.loaded {
-        format!(
-            "Refresh error · showing {} snapshot | {}",
-            app.updated, app.error
-        )
+        i18n::notice_refresh_error(&app.updated, &app.error, lang)
     } else if !app.error.is_empty() {
-        format!("Initial load failed | {}", app.error)
+        i18n::notice_initial_load_failed(&app.error, lang)
     } else {
         app.action_error.clone()
     };
 
     let corrupt_warning = if !active_corrupt.is_empty() {
-        format!(
-            "Corrupt active ledger ({}): {} (press ! to inspect/quarantine)",
-            active_corrupt.len(),
-            active_corrupt[0].file
-        )
+        i18n::notice_corrupt_active(active_corrupt.len(), &active_corrupt[0].file, lang)
     } else if app.history_view && !history_corrupt.is_empty() {
-        format!(
-            "Corrupt history ledger ({}): {} (press ! to inspect/quarantine/mute)",
-            history_corrupt.len(),
-            history_corrupt[0].file
-        )
+        i18n::notice_corrupt_history(history_corrupt.len(), &history_corrupt[0].file, lang)
     } else {
         String::new()
     };
 
     let filter_notice = if app.filter_editing {
-        format!("Filter: {}_  (Enter confirm · Esc clear)", app.filter_text)
+        i18n::notice_filter_editing(&app.filter_text, lang)
     } else if !app.filter_text.is_empty() {
-        format!("Filter: {}  (/ edit · Esc clear)", app.filter_text)
+        i18n::notice_filter_active(&app.filter_text, lang)
     } else {
         String::new()
     };
 
     let inline_x = text_width(&header_left) as u16 + 3;
-    let right_limit = if !busy.is_empty() || width >= 100 {
-        status_x.saturating_sub(2)
-    } else {
-        width.saturating_sub(18)
-    };
+    let right_limit = status_x.saturating_sub(2);
     let mut inline_shown = false;
     if !app.action_message.is_empty() && error_warning.is_empty() && !app.filter_editing {
         let cand = format!("· {}", app.action_message);
@@ -888,7 +1146,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         )
     } else if !filter_notice.is_empty() {
         (filter_notice, style_for("muted", no_color))
-    } else if let Some(first_warn) = app.project_warnings.first() {
+    } else if let Some(first_warn) = app
+        .project_warnings
+        .first()
+        .or_else(|| app.startup_warnings.first())
+    {
         (first_warn.clone(), style_for("scope_pending", no_color))
     } else {
         (String::new(), Style::default())
@@ -903,7 +1165,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
     let mut header_y: u16 = 1;
     if app.global_mode && !show_sidebar {
         let strip_y = header_y;
-        let prefix = "Projects: ";
+        let prefix = i18n::narrow_projects_prefix(lang);
         put_str(
             buf,
             strip_y,
@@ -913,7 +1175,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             width.saturating_sub(2),
         );
         let mut cursor_x = 1 + text_width(prefix) as u16;
-        let switch_hint = "p Switch";
+        let switch_hint = i18n::narrow_projects_switch(lang);
         let switch_w = text_width(switch_hint) as u16;
         let max_strip_x = width.saturating_sub(switch_w + 3);
         let entries = app.all_project_entries();
@@ -1021,10 +1283,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             header_y,
             project_w,
             body_h,
-            "Projects",
+            i18n::pane_projects_title(lang),
             app.focus == PaneFocus::Projects,
             true,
-            "[/] step · p search",
+            i18n::pane_projects_hint(lang),
             no_color,
         );
         push_region!(
@@ -1132,7 +1394,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         let now = utc_now();
         let mut current_day: Option<String> = None;
         for (idx, rec) in records.iter().enumerate() {
-            let (day, _) = local_day_and_time(str_v(rec, "finished_at"), now);
+            let (day, _) = local_day_and_time_for(str_v(rec, "finished_at"), now, lang);
             if current_day.as_deref() != Some(day.as_str()) {
                 display_rows.push(DisplayRow::Header(day.clone()));
                 current_day = Some(day);
@@ -1177,20 +1439,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         (lw, lh, 0, header_y + lh, lw, body_h.saturating_sub(lh))
     };
 
-    let list_title = if app.global_mode {
-        if let Some(proj) = app.selected_project_summary() {
-            format!("Sessions · {}", proj.name)
-        } else {
-            "Sessions · All".to_string()
-        }
-    } else {
-        "Sessions".to_string()
-    };
-    let list_hint = if app.history_view {
-        "↑↓ select · / search · f filter"
-    } else {
-        "↑↓ select · Tab detail"
-    };
+    let list_title = i18n::pane_sessions_title(
+        app.global_mode,
+        app.selected_project_summary().map(|p| p.name.as_str()),
+        lang,
+    );
+    let list_hint = i18n::pane_sessions_hint(app.history_view, lang);
     draw_frame_box(
         buf,
         list_x,
@@ -1288,12 +1542,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                         / 0.18) as usize;
                     icon = SPINNER[tick % SPINNER.len()];
                 }
-                let label = if expired {
-                    format!("{icon} expired")
-                } else if status == "working" {
+                let label = if !expired && status == "working" {
                     icon.to_string()
                 } else {
-                    format!("{icon} {status}")
+                    format!("{icon} {}", i18n::status_badge_text(status, expired, lang))
                 };
 
                 put_str(
@@ -1348,9 +1600,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 }
 
                 let identity = if app.history_view {
-                    let (_, hh_mm) = local_day_and_time(str_v(rec, "finished_at"), utc_now());
-                    let dur =
-                        format_duration(str_v(rec, "started_at"), str_v(rec, "finished_at"), true);
+                    let (_, hh_mm) =
+                        local_day_and_time_for(str_v(rec, "finished_at"), utc_now(), lang);
+                    let dur = format_duration_for(
+                        str_v(rec, "started_at"),
+                        str_v(rec, "finished_at"),
+                        true,
+                        lang,
+                    );
                     let br = str_v(rec, "branch");
                     let mut meta = format!(" · {hh_mm} · {dur}");
                     if !br.is_empty() && br != "main" && br != "master" {
@@ -1360,7 +1617,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 } else {
                     let agent = {
                         let a = str_v(rec, "agent");
-                        if a.is_empty() { "unknown" } else { a }
+                        if a.is_empty() {
+                            i18n::unknown_agent(lang)
+                        } else {
+                            a
+                        }
                     };
                     let br = {
                         let b = str_v(rec, "branch");
@@ -1392,15 +1653,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
     }
 
     if records.is_empty() {
-        let empty = if !app.loaded && !app.error.is_empty() {
-            " Initial read failed; press r to retry"
-        } else if !app.loaded {
-            " Reading coordination ledger…"
-        } else if !app.filter_text.is_empty() || app.history_filter != HistoryFilter::All {
-            " No matching sessions"
-        } else {
-            " No sessions"
-        };
+        let empty = i18n::empty_sessions_text(
+            app.loaded,
+            !app.error.is_empty(),
+            !app.filter_text.is_empty() || app.history_filter != HistoryFilter::All,
+            lang,
+        );
         put_str(
             buf,
             list_top,
@@ -1430,7 +1688,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
     if !records.is_empty() && det_inner_w > 0 {
         let rec = &records[selected_index];
         let residual = app.residual_for_record(rec).cloned();
-        let raw_lines = build_detail_lines(rec, &app.sessions, residual.as_ref(), app.global_mode);
+        let raw_lines =
+            build_detail_lines_for(rec, &app.sessions, residual.as_ref(), app.global_mode, lang);
         let mut wrapped: Vec<StyledLine> = Vec::new();
         for item in raw_lines {
             for part in wrap_lines(&item.text, det_inner_w) {
@@ -1462,13 +1721,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             );
         }
     } else if det_inner_h > 0 && det_inner_w > 0 {
-        let empty = if !app.loaded && !app.error.is_empty() {
-            "Initial read failed; press r to retry"
-        } else if !app.loaded {
-            "Reading coordination ledger…"
-        } else {
-            "No session details"
-        };
+        let empty = i18n::empty_details_text(app.loaded, !app.error.is_empty(), lang);
         put_str(
             buf,
             det_inner_top,
@@ -1479,18 +1732,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         );
     }
 
-    let detail_hint = if app.terminal_available {
-        "↑↓ scroll · o/g open · c copy · Tab pane"
-    } else {
-        "↑↓ scroll · c copy resume cmd · Tab pane"
-    };
+    let detail_hint = i18n::pane_details_hint(app.terminal_available, lang);
     draw_frame_box(
         buf,
         detail_x,
         detail_y,
         detail_w,
         detail_h,
-        "Details",
+        i18n::pane_details_title(lang),
         app.focus == PaneFocus::Detail,
         true,
         detail_hint,
@@ -1505,4 +1754,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         app.detail_offset,
         no_color,
     );
+
+    if app.help_open {
+        draw_help_overlay(buf, app, no_color);
+    }
 }

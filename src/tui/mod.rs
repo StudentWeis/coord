@@ -2,10 +2,12 @@ pub mod app;
 pub mod view;
 
 use crate::error::{CoordinationError, Result};
+use crate::i18n::{LangSetting, resolve_dashboard_lang};
 use crate::osc7577::{
     OSC7577_TOKEN_ENV, ProgramResumeSender, format_osc7577_clear, format_osc7577_resume,
 };
 use crate::path_util::canonicalize_clean;
+use crate::registry::{load_config, load_preferences, preferences_path};
 use crate::store::StateStore;
 use app::DashboardApp;
 use crossterm::event::{
@@ -52,6 +54,7 @@ pub fn run_dashboard(
     current_repo: Option<PathBuf>,
     initial_state_dir: Option<PathBuf>,
     resume_argv: &[String],
+    cli_lang: Option<LangSetting>,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(CoordinationError::new(
@@ -96,7 +99,31 @@ pub fn run_dashboard(
     let mut terminal = Terminal::new(backend)
         .map_err(|e| CoordinationError::new(format!("cannot create terminal backend: {e}")))?;
 
-    let mut app = DashboardApp::new(store, global_mode, current_repo, initial_state_dir);
+    let (config, _config_warning) = load_config();
+    let pref_path = preferences_path();
+    let (prefs, pref_warning) = load_preferences(Some(&pref_path));
+    let resolved_lang = resolve_dashboard_lang(cli_lang, config.language, prefs.language);
+    let mut startup_warnings = Vec::new();
+    if let Some(w) = resolved_lang.warning {
+        startup_warnings.push(w);
+    }
+    if let Some(w) = pref_warning {
+        startup_warnings.push(w);
+    }
+
+    let mut app = DashboardApp::with_language(
+        store,
+        global_mode,
+        current_repo,
+        initial_state_dir,
+        resolved_lang.lang,
+        resolved_lang
+            .source
+            .is_override()
+            .then_some(resolved_lang.source),
+        Some(pref_path),
+        startup_warnings,
+    );
     let mut needs_draw = true;
     let mut last_anim_frame = None;
 

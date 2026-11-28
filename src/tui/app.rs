@@ -1,4 +1,5 @@
 use crate::engine::{ListOptions, finish_command, list_command};
+use crate::i18n::{self, Lang, LangSource};
 use crate::integrations::{
     copy_text_local, detect_terminal_provider, format_osc52_sequence, format_resume_command,
     open_in_terminal, resume_argv,
@@ -9,10 +10,10 @@ use crate::path_util::{canonicalize_clean, ignores_case, short_path};
 use crate::registry::{
     ProjectSummary, ResidualWorktree, collect_project_snapshots, discover_projects,
     inspect_residual_worktrees, list_project_snapshot, load_config, reclaim_worktrees_locked,
-    worktrees_dir,
+    save_language_preference, worktrees_dir,
 };
 use crate::store::{CorruptEntry, QuarantineReport, StateStore};
-use crate::time_util::{parse_time, relative_time};
+use crate::time_util::{parse_time, relative_time_for};
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::Value;
@@ -116,14 +117,11 @@ pub enum JobKind {
 
 impl JobKind {
     pub fn busy_text(self) -> &'static str {
-        match self {
-            Self::Refresh => "Refreshing",
-            Self::Copy => "Copying",
-            Self::Finish => "Stopping",
-            Self::Quarantine => "Quarantining",
-            Self::ReclaimWorktrees => "Reclaiming",
-            Self::TerminalOpen => "Opening",
-        }
+        self.busy_text_for(Lang::En)
+    }
+
+    pub fn busy_text_for(self, lang: Lang) -> &'static str {
+        i18n::busy_text(self, lang)
     }
 }
 
@@ -140,6 +138,7 @@ pub enum MouseAction {
     SelectProject(Option<String>),
     PickerProject(Option<String>),
     SelectWorktree(usize),
+    ScrollHelp,
     TriggerKey(KeyCode),
 }
 
@@ -164,17 +163,14 @@ pub enum WorktreeConfirmMode {
     All,
 }
 
-fn copy_for_tui(text: &str) -> std::result::Result<Option<String>, String> {
+fn copy_for_tui(text: &str, lang: Lang) -> std::result::Result<Option<String>, String> {
     if copy_text_local(text) {
         return Ok(None);
     }
     if std::io::stdout().is_terminal() {
         return Ok(Some(format_osc52_sequence(text)));
     }
-    Err(
-        "clipboard unavailable: install pbcopy/wl-copy/xclip/xsel or run in an OSC 52 terminal"
-            .to_string(),
-    )
+    Err(i18n::msg_clipboard_unavailable(lang).to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +265,14 @@ pub fn scope_tree(
     scopes: &[String],
     labels: Option<&BTreeMap<String, &'static str>>,
 ) -> Vec<StyledLine> {
+    scope_tree_for(scopes, labels, Lang::En)
+}
+
+pub fn scope_tree_for(
+    scopes: &[String],
+    labels: Option<&BTreeMap<String, &'static str>>,
+    lang: Lang,
+) -> Vec<StyledLine> {
     #[derive(Default)]
     struct Node {
         children: BTreeMap<String, Node>,
@@ -288,6 +292,7 @@ pub fn scope_tree(
         root_len: usize,
         terminals: &'a BTreeSet<Vec<String>>,
         labels: Option<&'a BTreeMap<String, &'static str>>,
+        lang: Lang,
         out: &'a mut Vec<StyledLine>,
     }
 
@@ -320,13 +325,13 @@ pub fn scope_tree(
             let joined = current_path.join("/");
             let annotation = ctx.labels.and_then(|m| m.get(&joined).copied());
             if name == "." {
-                label.push_str(" (entire repository)");
+                label.push_str(i18n::scope_entire_repo(ctx.lang));
             }
             if annotation.is_none()
                 && !current_node.children.is_empty()
                 && ctx.terminals.contains(&current_path)
             {
-                label.push_str(" [scope]");
+                label.push_str(i18n::scope_marker(ctx.lang));
             }
             let connector = if sole_root {
                 ""
@@ -367,6 +372,7 @@ pub fn scope_tree(
         root_len: root.children.len(),
         terminals: &terminals,
         labels,
+        lang,
         out: &mut lines,
     };
     render_node(&root, Vec::new(), String::new(), false, &mut ctx);
@@ -378,6 +384,16 @@ pub fn build_detail_lines(
     active_records: &[Value],
     residual: Option<&ResidualWorktree>,
     show_project: bool,
+) -> Vec<StyledLine> {
+    build_detail_lines_for(record, active_records, residual, show_project, Lang::En)
+}
+
+pub fn build_detail_lines_for(
+    record: &Value,
+    active_records: &[Value],
+    residual: Option<&ResidualWorktree>,
+    show_project: bool,
+    lang: Lang,
 ) -> Vec<StyledLine> {
     let mut lines = vec![StyledLine::plain(str_val(record, "task"))];
 
@@ -394,7 +410,10 @@ pub fn build_detail_lines(
             }
         }
         lines.push(StyledLine::plain(""));
-        lines.push(StyledLine::styled("Blocked By", "heading"));
+        lines.push(StyledLine::styled(
+            i18n::detail_heading_blocked_by(lang),
+            "heading",
+        ));
         for id in blocked_by {
             let task_name = names.get(&id).map(String::as_str).unwrap_or(&id);
             let short_id = if id.len() > 8 {
@@ -402,8 +421,8 @@ pub fn build_detail_lines(
             } else {
                 &id
             };
-            lines.push(StyledLine::plain(format!(
-                "Waiting on {task_name} ({short_id})"
+            lines.push(StyledLine::plain(i18n::detail_waiting_on(
+                task_name, short_id, lang,
             )));
         }
     }
@@ -411,14 +430,20 @@ pub fn build_detail_lines(
     let note = str_val(record, "note");
     if !note.is_empty() {
         lines.push(StyledLine::plain(""));
-        lines.push(StyledLine::styled("Latest Note", "heading"));
+        lines.push(StyledLine::styled(
+            i18n::detail_heading_note(lang),
+            "heading",
+        ));
         lines.push(StyledLine::plain(note));
     }
 
     let summary = str_val(record, "summary");
     if !summary.is_empty() {
         lines.push(StyledLine::plain(""));
-        lines.push(StyledLine::styled("Result Summary", "heading"));
+        lines.push(StyledLine::styled(
+            i18n::detail_heading_summary(lang),
+            "heading",
+        ));
         lines.push(StyledLine::plain(summary));
     }
 
@@ -426,9 +451,12 @@ pub fn build_detail_lines(
     let held_scopes = vec_str_val(record, "held_scopes");
     let finished = !str_val(record, "finished_at").is_empty();
     lines.push(StyledLine::plain(""));
-    lines.push(StyledLine::styled("Write Scopes", "heading"));
+    lines.push(StyledLine::styled(
+        i18n::detail_heading_scopes(lang),
+        "heading",
+    ));
     if write_scopes.is_empty() {
-        lines.push(StyledLine::styled("(none)", "muted"));
+        lines.push(StyledLine::styled(i18n::detail_none(lang), "muted"));
     } else {
         let mut all_scopes: Vec<String> = write_scopes.clone();
         for h in &held_scopes {
@@ -456,84 +484,101 @@ pub fn build_detail_lines(
             };
             labels.insert(s.clone(), tag);
         }
-        lines.extend(scope_tree(&all_scopes, Some(&labels)));
+        lines.extend(scope_tree_for(&all_scopes, Some(&labels), lang));
     }
 
     lines.push(StyledLine::plain(""));
-    lines.push(StyledLine::styled("Workspace & Timing", "heading"));
+    lines.push(StyledLine::styled(
+        i18n::detail_heading_workspace(lang),
+        "heading",
+    ));
     if show_project && !str_val(record, "project").is_empty() {
-        lines.push(StyledLine::plain(format!(
-            "Project:  {}",
-            str_val(record, "project")
+        lines.push(StyledLine::plain(i18n::detail_field_project(
+            str_val(record, "project"),
+            lang,
         )));
     }
-    lines.push(StyledLine::plain(format!(
-        "Worktree: {}",
-        short_path(str_val(record, "worktree"))
+    lines.push(StyledLine::plain(i18n::detail_field_worktree(
+        &short_path(str_val(record, "worktree")),
+        lang,
     )));
     let branch = str_val(record, "branch");
-    lines.push(StyledLine::plain(format!(
-        "Branch:   {}",
-        if branch.is_empty() { "-" } else { branch }
+    lines.push(StyledLine::plain(i18n::detail_field_branch(
+        if branch.is_empty() { "-" } else { branch },
+        lang,
     )));
 
     if let Some(ws) = record.get("workspace") {
-        lines.push(StyledLine::plain(format!(
-            "Managed:  {} → {} ({})",
+        lines.push(StyledLine::plain(i18n::detail_field_managed(
             str_val(ws, "state"),
             str_val(ws, "target_branch"),
-            short_path(str_val(ws, "target_worktree"))
+            &short_path(str_val(ws, "target_worktree")),
+            lang,
         )));
         let ic = str_val(ws, "integrated_commit");
         if !ic.is_empty() {
-            lines.push(StyledLine::plain(format!("Merged:   {ic}")));
+            lines.push(StyledLine::plain(i18n::detail_field_merged(ic, lang)));
         }
     }
     if let Some(res_wt) = residual {
-        lines.push(StyledLine::plain(format!(
-            "Leftover: {} (press w to inspect)",
-            res_wt.status_label
-        )));
+        lines.push(StyledLine::plain(i18n::detail_field_leftover(res_wt, lang)));
     }
     let resumed_from = str_val(record, "resumed_from");
     if !resumed_from.is_empty() {
-        lines.push(StyledLine::plain(format!("Resumed:  {resumed_from}")));
+        lines.push(StyledLine::plain(i18n::detail_field_resumed(
+            resumed_from,
+            lang,
+        )));
     }
     if !finished {
         let hb = str_val(record, "heartbeat_at");
         let exp = str_val(record, "lease_expires_at");
-        lines.push(StyledLine::plain(format!(
-            "Heartbeat: {} ({hb})",
-            relative_time(hb, false)
+        lines.push(StyledLine::plain(i18n::detail_field_heartbeat(
+            &relative_time_for(hb, false, lang),
+            hb,
+            lang,
         )));
-        lines.push(StyledLine::plain(format!(
-            "Lease:     {} (until {exp})",
-            relative_time(exp, true)
+        lines.push(StyledLine::plain(i18n::detail_field_lease(
+            &relative_time_for(exp, true, lang),
+            exp,
+            lang,
         )));
     }
 
     lines.push(StyledLine::plain(""));
-    lines.push(StyledLine::styled("Session Metadata", "heading"));
-    lines.push(StyledLine::plain(format!(
-        "Session:  {}",
-        str_val(record, "session_id")
+    lines.push(StyledLine::styled(
+        i18n::detail_heading_metadata(lang),
+        "heading",
+    ));
+    lines.push(StyledLine::plain(i18n::detail_field_session(
+        str_val(record, "session_id"),
+        lang,
     )));
     let agent = {
         let a = str_val(record, "agent");
-        if a.is_empty() { "unknown" } else { a }
+        if a.is_empty() {
+            i18n::unknown_agent(lang)
+        } else {
+            a
+        }
     };
     let native = {
         let n = str_val(record, "agent_session_id");
         if n.is_empty() { "-" } else { n }
     };
-    lines.push(StyledLine::plain(format!("Agent:    {agent} / {native}")));
-    lines.push(StyledLine::plain(format!(
-        "Started:  {}",
-        str_val(record, "started_at")
+    lines.push(StyledLine::plain(i18n::detail_field_agent(
+        agent, native, lang,
+    )));
+    lines.push(StyledLine::plain(i18n::detail_field_started(
+        str_val(record, "started_at"),
+        lang,
     )));
     let finished_at = str_val(record, "finished_at");
     if !finished_at.is_empty() {
-        lines.push(StyledLine::plain(format!("Finished: {finished_at}")));
+        lines.push(StyledLine::plain(i18n::detail_field_finished(
+            finished_at,
+            lang,
+        )));
     }
 
     lines
@@ -640,6 +685,7 @@ pub struct DashboardApp {
     pub filter_text: String,
     pub filter_editing: bool,
     pub help_open: bool,
+    pub help_offset: usize,
     pub stop_target: Option<Value>,
     pub stop_confirmed: bool,
     pub corrupt_open: bool,
@@ -663,6 +709,10 @@ pub struct DashboardApp {
     pub pending_osc52: Option<String>,
     pub terminal_available: bool,
     pub mouse_regions: Vec<MouseRegion>,
+    pub lang: Lang,
+    pub lang_override: Option<LangSource>,
+    pub preferences_path: Option<PathBuf>,
+    pub startup_warnings: Vec<String>,
 }
 
 impl DashboardApp {
@@ -671,6 +721,29 @@ impl DashboardApp {
         global_mode: bool,
         current_repo: Option<PathBuf>,
         initial_state_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_language(
+            store,
+            global_mode,
+            current_repo,
+            initial_state_dir,
+            Lang::En,
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_language(
+        store: Option<StateStore>,
+        global_mode: bool,
+        current_repo: Option<PathBuf>,
+        initial_state_dir: Option<PathBuf>,
+        lang: Lang,
+        lang_override: Option<LangSource>,
+        preferences_path: Option<PathBuf>,
+        startup_warnings: Vec<String>,
     ) -> Self {
         let current_repo = current_repo.map(|p| canonicalize_clean(&p).unwrap_or(p));
         let current_state_dir = store
@@ -721,6 +794,7 @@ impl DashboardApp {
             filter_text: String::new(),
             filter_editing: false,
             help_open: false,
+            help_offset: 0,
             stop_target: None,
             stop_confirmed: false,
             corrupt_open: false,
@@ -744,7 +818,30 @@ impl DashboardApp {
             pending_osc52: None,
             terminal_available: Self::terminal_integration_available(),
             mouse_regions: Vec::new(),
+            lang,
+            lang_override,
+            preferences_path,
+            startup_warnings,
         }
+    }
+
+    pub fn toggle_language(&mut self) {
+        self.lang = self.lang.toggle();
+        let mut save_failed = false;
+        if self.lang_override.is_none()
+            && let Some(ref path) = self.preferences_path
+        {
+            if save_language_preference(self.lang, Some(path)).is_err() {
+                save_failed = true;
+            } else {
+                self.startup_warnings.clear();
+            }
+        }
+        self.set_message(i18n::msg_lang_switched(
+            self.lang,
+            self.lang_override,
+            save_failed,
+        ));
     }
 
     pub fn record_state_dir(&self, record: &Value) -> String {
@@ -787,7 +884,7 @@ impl DashboardApp {
         if let Some(ref s) = self.store {
             return Ok(s.clone());
         }
-        Err("cannot determine coordination ledger for target repository".to_string())
+        Err(i18n::msg_ledger_unknown(self.lang).to_string())
     }
 
     pub fn selected_project_summary(&self) -> Option<&ProjectSummary> {
@@ -799,7 +896,7 @@ impl DashboardApp {
         let mut out = Vec::with_capacity(self.projects.len() + 1);
         out.push(ProjectListEntry {
             key: None,
-            name: "All".to_string(),
+            name: i18n::all_projects_label(self.lang).to_string(),
             repo_root: String::new(),
             pinned: false,
             active_count: self.projects.iter().map(|p| p.active_count).sum(),
@@ -840,6 +937,7 @@ impl DashboardApp {
             .into_iter()
             .filter(|e| {
                 e.name.to_lowercase().contains(&q)
+                    || (e.key.is_none() && ("all".contains(&q) || "全部".contains(&q)))
                     || short_path(&e.repo_root).to_lowercase().contains(&q)
                     || e.repo_root.to_lowercase().contains(&q)
             })
@@ -896,7 +994,7 @@ impl DashboardApp {
             self.error = self
                 .selected_project_summary()
                 .filter(|s| !s.error.is_empty())
-                .map(|s| format!("Project unreadable: {}", s.error))
+                .map(|s| i18n::msg_project_unreadable(&s.error, self.lang))
                 .unwrap_or_default();
             return;
         }
@@ -1308,9 +1406,10 @@ impl DashboardApp {
         match outcome {
             Err(err) => {
                 if kind == JobKind::Refresh {
-                    self.error = format!("Refresh failed (keeping previous data): {err}");
+                    self.error = i18n::msg_refresh_failed(&err, self.lang);
                 } else {
-                    self.action_error = format!("{} failed: {err}", kind.busy_text());
+                    let localized = i18n::localize_integration_error(&err, self.lang);
+                    self.action_error = i18n::msg_action_failed(kind, &localized, self.lang);
                 }
             }
             Ok(payload) => match payload {
@@ -1373,29 +1472,24 @@ impl DashboardApp {
                     if let Some(seq) = osc52 {
                         self.pending_osc52 = Some(seq);
                     }
-                    self.set_message(format!("✓ Copied: {label}"));
+                    self.set_message(i18n::msg_copied(&label, self.lang));
                 }
                 JobPayload::OpenedTerminal { label, provider } => {
-                    self.set_message(format!("✓ Opened in {provider}: {label}"));
+                    let provider_name = if self.lang == Lang::Zh && provider == "terminal" {
+                        "终端"
+                    } else {
+                        provider
+                    };
+                    self.set_message(i18n::msg_opened_terminal(provider_name, &label, self.lang));
                 }
                 JobPayload::Quarantined(count) => {
-                    self.set_message(format!(
-                        "✓ Quarantined {count} corrupt record(s) to corrupt/"
-                    ));
+                    self.set_message(i18n::msg_quarantined(count, self.lang));
                 }
                 JobPayload::Reclaimed { reclaimed, skipped } => {
-                    if skipped > 0 {
-                        self.set_message(format!(
-                            "✓ Reclaimed {reclaimed} worktree(s) ({skipped} skipped)"
-                        ));
-                    } else {
-                        self.set_message(format!("✓ Reclaimed {reclaimed} worktree(s)"));
-                    }
+                    self.set_message(i18n::msg_reclaimed(reclaimed, skipped, self.lang));
                 }
                 JobPayload::Finished => {
-                    self.set_message(
-                        "✓ Abandoned coordination lease (agent process left untouched)",
-                    );
+                    self.set_message(i18n::msg_abandoned_lease(self.lang));
                 }
             },
         }
@@ -1489,7 +1583,7 @@ impl DashboardApp {
         } else {
             '…'
         };
-        format!("{symbol} {}", pending.kind.busy_text())
+        format!("{symbol} {}", pending.kind.busy_text_for(self.lang))
     }
 
     fn maybe_load_more_history(&mut self) {
@@ -1507,9 +1601,9 @@ impl DashboardApp {
         self.history_limit += 30;
         self.next_refresh = Instant::now();
         self.loading_more_history = true;
-        self.set_message(format!(
-            "Loading latest {} history entries…",
-            self.history_limit
+        self.set_message(i18n::msg_loading_more_history(
+            self.history_limit,
+            self.lang,
         ));
     }
 
@@ -1537,7 +1631,7 @@ impl DashboardApp {
         self.action_error.clear();
         self.action_message.clear();
         if self.pending.is_some() {
-            self.set_message("Wait for the current action to finish");
+            self.set_message(i18n::msg_wait_current_action(self.lang));
             return;
         }
         let (config, _) = load_config();
@@ -1620,6 +1714,13 @@ impl DashboardApp {
                 MouseAction::SelectWorktree(idx) => {
                     if click {
                         self.worktrees_selected = idx;
+                    }
+                    return true;
+                }
+                MouseAction::ScrollHelp => {
+                    if scroll != 0 {
+                        let next = self.help_offset as isize + scroll * 2;
+                        self.help_offset = next.max(0) as usize;
                     }
                     return true;
                 }
@@ -1748,6 +1849,7 @@ impl DashboardApp {
                                 .cloned()
                                 .collect(),
                         };
+                        let lang = self.lang;
                         self.start_job(JobKind::ReclaimWorktrees, move || {
                             let (reclaimed, skipped, errors) =
                                 reclaim_worktrees_locked(&targets, false);
@@ -1757,7 +1859,11 @@ impl DashboardApp {
                             if reclaimed.is_empty()
                                 && let Some(skip) = skipped.first()
                             {
-                                return Err(format!("skipped {}: {}", skip.branch, skip.reason));
+                                return Err(i18n::msg_skipped_worktree(
+                                    &skip.branch,
+                                    &skip.reason,
+                                    lang,
+                                ));
                             }
                             Ok(JobPayload::Reclaimed {
                                 reclaimed: reclaimed.len(),
@@ -1784,7 +1890,7 @@ impl DashboardApp {
                 }
                 KeyCode::Char('c') if len > 0 => {
                     if self.pending.is_some() {
-                        self.set_message("Wait for the current action to finish");
+                        self.set_message(i18n::msg_wait_current_action(self.lang));
                         return true;
                     }
                     let item =
@@ -1794,15 +1900,16 @@ impl DashboardApp {
                         .cleanup_command
                         .clone()
                         .unwrap_or_else(|| item.inspect_command.clone());
-                    let label = item.status_label.clone();
+                    let lang = self.lang;
+                    let label = i18n::worktree_status_label(&item, lang);
                     self.action_error.clear();
                     self.start_job(JobKind::Copy, move || {
-                        let osc52 = copy_for_tui(&cmd)?;
+                        let osc52 = copy_for_tui(&cmd, lang)?;
                         Ok(JobPayload::Copied {
                             label: if is_cleanup {
                                 cmd
                             } else {
-                                format!("inspect ({label}): {cmd}")
+                                i18n::msg_inspect_cmd(&label, &cmd, lang)
                             },
                             osc52,
                         })
@@ -1815,10 +1922,9 @@ impl DashboardApp {
                         self.action_error.clear();
                         self.worktrees_confirm = Some(WorktreeConfirmMode::One(Box::new(item)));
                     } else {
-                        self.action_error = format!(
-                            "Cannot reclaim {} ({}) automatically; inspect first",
-                            item.branch, item.status_label
-                        );
+                        let status_label = i18n::worktree_status_label(&item, self.lang);
+                        self.action_error =
+                            i18n::msg_cannot_reclaim(&item.branch, &status_label, self.lang);
                     }
                 }
                 KeyCode::Char('X') if len > 0 && self.pending.is_none() => {
@@ -1832,7 +1938,7 @@ impl DashboardApp {
                         self.worktrees_confirm = Some(WorktreeConfirmMode::All);
                     } else {
                         self.action_error =
-                            "No reclaimable (merged and clean) worktrees to prune".to_string();
+                            i18n::msg_no_reclaimable_worktrees(self.lang).to_string();
                     }
                 }
                 KeyCode::Char('o') if len > 0 => {
@@ -1938,10 +2044,10 @@ impl DashboardApp {
                     let k = Self::corrupt_key(item);
                     let fname = item.file.clone();
                     if self.ignored_corrupt.remove(&k) {
-                        self.set_message(format!("Restored alert: {fname}"));
+                        self.set_message(i18n::msg_restored_alert(&fname, self.lang));
                     } else {
                         self.ignored_corrupt.insert(k);
-                        self.set_message(format!("Muted alert for this session: {fname}"));
+                        self.set_message(i18n::msg_muted_alert(&fname, self.lang));
                     }
                 }
                 KeyCode::Char('I') if len > 0 => {
@@ -1953,9 +2059,9 @@ impl DashboardApp {
                         }
                     }
                     if count > 0 {
-                        self.set_message(format!("Muted {count} corrupt history alert(s)"));
+                        self.set_message(i18n::msg_muted_history_alerts(count, self.lang));
                     } else {
-                        self.set_message("No corrupt history records to mute");
+                        self.set_message(i18n::msg_no_corrupt_history_to_mute(self.lang));
                     }
                 }
                 KeyCode::Char('x') | KeyCode::Enter if len > 0 && self.pending.is_none() => {
@@ -1972,13 +2078,36 @@ impl DashboardApp {
 
         if code == KeyCode::Char('?') {
             self.help_open = !self.help_open;
+            self.help_offset = 0;
             return true;
         }
         if self.help_open {
-            if code == KeyCode::Esc {
-                self.help_open = false;
+            match code {
+                KeyCode::Esc => self.help_open = false,
+                KeyCode::Char('L') => self.toggle_language(),
+                KeyCode::Char('m') => {
+                    self.motion = !self.motion;
+                    self.set_message(i18n::msg_motion_toggled(self.motion, self.lang));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_offset = self.help_offset.saturating_add(1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_offset = self.help_offset.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    self.help_offset = self.help_offset.saturating_add(5);
+                }
+                KeyCode::PageUp => {
+                    self.help_offset = self.help_offset.saturating_sub(5);
+                }
+                KeyCode::Home => {
+                    self.help_offset = 0;
+                }
+                KeyCode::Char('q') => return false,
+                _ => {}
             }
-            return code != KeyCode::Char('q');
+            return true;
         }
 
         if self.filter_editing {
@@ -2019,10 +2148,13 @@ impl DashboardApp {
                         JobKind::Finish | JobKind::Quarantine | JobKind::ReclaimWorktrees
                     )
                 {
-                    self.set_message("Writing ledger; wait for operation to complete");
+                    self.set_message(i18n::msg_writing_ledger(self.lang));
                     return true;
                 }
                 return false;
+            }
+            KeyCode::Char('L') => {
+                self.toggle_language();
             }
             KeyCode::Char('!') => {
                 if !self.corrupt.is_empty() {
@@ -2030,7 +2162,7 @@ impl DashboardApp {
                     self.corrupt_confirm = None;
                     self.corrupt_selected = self.corrupt_selected.min(self.corrupt.len() - 1);
                 } else {
-                    self.set_message("No corrupt ledger records");
+                    self.set_message(i18n::msg_no_corrupt_records(self.lang));
                 }
             }
             KeyCode::Char('w') => {
@@ -2041,7 +2173,7 @@ impl DashboardApp {
                         .worktrees_selected
                         .min(self.residual_worktrees.len() - 1);
                 } else {
-                    self.set_message("No residual managed worktrees");
+                    self.set_message(i18n::msg_no_residual_worktrees(self.lang));
                 }
             }
             KeyCode::Char('p') if self.global_mode => {
@@ -2063,22 +2195,18 @@ impl DashboardApp {
                 }
             }
             KeyCode::Char('c' | 'x' | 'o' | 'g') if self.pending.is_some() => {
-                self.set_message("Wait for the current action to finish");
+                self.set_message(i18n::msg_wait_current_action(self.lang));
             }
             KeyCode::Char('m') => {
                 self.motion = !self.motion;
-                self.set_message(if self.motion {
-                    "Motion enabled"
-                } else {
-                    "Motion disabled"
-                });
+                self.set_message(i18n::msg_motion_toggled(self.motion, self.lang));
             }
             KeyCode::Char('c') => {
                 self.action_error.clear();
                 self.action_message.clear();
                 let records = self.filtered_records();
                 if records.is_empty() {
-                    self.action_error = "Copy failed: no session selected".to_string();
+                    self.action_error = i18n::msg_copy_no_session(self.lang).to_string();
                 } else {
                     let rec = &records[self.index_in(&records)];
                     let (config, _) = load_config();
@@ -2093,19 +2221,23 @@ impl DashboardApp {
                     match resume_argv(agent, native, &config.agents) {
                         Ok(argv) => {
                             let cmd = format_resume_command(str_val(rec, "worktree"), &argv);
+                            let lang = self.lang;
                             self.start_job(JobKind::Copy, move || {
-                                let osc52 = copy_for_tui(&cmd)?;
+                                let osc52 = copy_for_tui(&cmd, lang)?;
                                 Ok(JobPayload::Copied { label: cmd, osc52 })
                             });
                         }
-                        Err(err) => self.action_error = format!("Copy failed: {err}"),
+                        Err(err) => {
+                            let localized = i18n::localize_integration_error(&err, self.lang);
+                            self.action_error = i18n::msg_copy_failed(&localized, self.lang);
+                        }
                     }
                 }
             }
             KeyCode::Char('o') => {
                 let records = self.filtered_records();
                 if records.is_empty() {
-                    self.action_error = "Open failed: no session selected".to_string();
+                    self.action_error = i18n::msg_open_no_session(self.lang).to_string();
                 } else {
                     let rec = &records[self.index_in(&records)];
                     let wt = str_val(rec, "worktree").to_string();
@@ -2127,7 +2259,7 @@ impl DashboardApp {
             KeyCode::Char('g') => {
                 let records = self.filtered_records();
                 if records.is_empty() {
-                    self.action_error = "Resume failed: no session selected".to_string();
+                    self.action_error = i18n::msg_resume_no_session(self.lang).to_string();
                 } else {
                     let rec = &records[self.index_in(&records)];
                     let (config, _) = load_config();
@@ -2156,7 +2288,10 @@ impl DashboardApp {
                             let lbl = tab_label(agent, &proj);
                             self.start_terminal_open(wt, lbl, Some(argv));
                         }
-                        Err(err) => self.action_error = format!("Resume failed: {err}"),
+                        Err(err) => {
+                            let localized = i18n::localize_integration_error(&err, self.lang);
+                            self.action_error = i18n::msg_resume_failed(&localized, self.lang);
+                        }
                     }
                 }
             }
@@ -2217,23 +2352,18 @@ impl DashboardApp {
                     HistoryFilter::Completed => HistoryFilter::Unfinished,
                     HistoryFilter::Unfinished => HistoryFilter::All,
                 };
-                let label = match self.history_filter {
-                    HistoryFilter::All => "Showing all history",
-                    HistoryFilter::Completed => "Showing completed only",
-                    HistoryFilter::Unfinished => "Showing unfinished (abandoned/superseded)",
-                };
-                self.set_message(label);
+                self.set_message(i18n::msg_history_filter(self.history_filter, self.lang));
                 self.ensure_filtered_history();
                 self.select(0);
             }
             KeyCode::Char('a') if self.history_view => {
                 if self.history_limit == 0 {
-                    self.set_message("Already showing full history");
+                    self.set_message(i18n::msg_already_full_history(self.lang));
                 } else {
                     self.history_limit = 0;
                     self.next_refresh = Instant::now();
                     self.loading_more_history = true;
-                    self.set_message("Loading full history…");
+                    self.set_message(i18n::msg_loading_full_history(self.lang));
                 }
             }
             KeyCode::Char('r') => {

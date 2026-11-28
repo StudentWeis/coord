@@ -198,3 +198,50 @@ fn unreadable_registry_emits_warning_and_prune_preserves_permission_blocked_repo
     }
     fs::set_permissions(&registry_file, fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+#[test]
+fn config_language_validation_and_dashboard_lang_flag() {
+    let tmp = TempDir::new().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+    let home = root.join("home");
+    let outside = root.join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let cfg_path = home.join("config.toml");
+    let run_projects = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_coord"))
+            .current_dir(&outside)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("COORD_CONFIG", &cfg_path)
+            .env("COORD_REGISTRY", home.join("registry.json"))
+            .env("COORD_SCAN_ROOTS", root.join("empty-scan"))
+            .args(["projects", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    fs::write(&cfg_path, "language = \"zh\"\n").unwrap();
+    let ok = run_projects();
+    assert!(ok["warnings"].as_array().unwrap().is_empty());
+
+    fs::write(&cfg_path, "language = \"fr\"\n").unwrap();
+    let bad = run_projects();
+    assert!(bad["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap_or("")
+            .contains("config key language must be")
+    }));
+
+    // Verify `coord dashboard --help` advertises `--lang`
+    let help = Command::new(env!("CARGO_BIN_EXE_coord"))
+        .args(["dashboard", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--lang"));
+}

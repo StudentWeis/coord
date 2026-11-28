@@ -1,6 +1,7 @@
 use crate::engine::{ListOptions, list_command};
 use crate::error::{CoordinationError, Result};
 use crate::git::{find_repo, git_output, git_run, is_ancestor, resolve_state_dir};
+use crate::i18n::{Lang, LangSetting};
 use crate::integrations::{
     AgentProfileConfig, TerminalConfig, format_cleanup_command, format_inspect_command,
 };
@@ -17,6 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+pub const PREFERENCES_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SCAN_DEPTH: usize = 2;
 
 const SKIP_SCAN_DIRS: &[&str] = &[
@@ -47,10 +49,16 @@ pub struct Project {
 pub struct CoordConfig {
     pub scan_roots: Vec<PathBuf>,
     pub scan_depth: usize,
+    pub language: Option<LangSetting>,
     pub projects: Vec<ConfigProjectEntry>,
     pub agents: BTreeMap<String, AgentProfileConfig>,
     pub terminal: TerminalConfig,
     pub config_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserPreferences {
+    pub language: Option<Lang>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +216,139 @@ pub fn config_path() -> PathBuf {
     base.join(".config/coord/config.toml")
 }
 
+pub fn preferences_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("COORD_PREFERENCES")
+        && !explicit.is_empty()
+    {
+        return resolve_clean_or_lexical(&expand_tilde(&explicit));
+    }
+    if let Ok(explicit_reg) = std::env::var("COORD_REGISTRY")
+        && !explicit_reg.is_empty()
+    {
+        return resolve_clean_or_lexical(&expand_tilde(&explicit_reg))
+            .with_file_name("preferences.json");
+    }
+    if let Ok(state_home) = std::env::var("XDG_STATE_HOME")
+        && !state_home.is_empty()
+    {
+        return expand_tilde(&state_home)
+            .join("coord")
+            .join("preferences.json");
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data)
+            .join("coord")
+            .join("preferences.json");
+    }
+    let base = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join(".local/state/coord/preferences.json")
+}
+
+fn validate_preferences_payload(payload: Value) -> Result<UserPreferences> {
+    let Some(obj) = payload.as_object() else {
+        return Err(CoordinationError::new("preferences root must be an object"));
+    };
+    if obj.get("schema_version").and_then(|v| v.as_u64())
+        != Some(u64::from(PREFERENCES_SCHEMA_VERSION))
+    {
+        return Err(CoordinationError::new(
+            "unsupported preferences schema_version",
+        ));
+    }
+    let language = match obj.get("language") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match Lang::parse(raw) {
+            Some(lang) => Some(lang),
+            None => {
+                return Err(CoordinationError::new(format!(
+                    "unsupported language preference: {raw}"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(CoordinationError::new(
+                "language preference must be a string",
+            ));
+        }
+    };
+    Ok(UserPreferences { language })
+}
+
+pub fn load_preferences(path: Option<&Path>) -> (UserPreferences, Option<String>) {
+    let owned;
+    let target = match path {
+        Some(p) => p,
+        None => {
+            owned = preferences_path();
+            &owned
+        }
+    };
+    let raw = match fs::read_to_string(target) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (UserPreferences::default(), None);
+        }
+        Err(err) => {
+            return (
+                UserPreferences::default(),
+                Some(format!(
+                    "cannot read local preferences ({}): {err}",
+                    target.display()
+                )),
+            );
+        }
+    };
+    match serde_json::from_str::<Value>(&raw)
+        .map_err(|e| CoordinationError::new(e.to_string()))
+        .and_then(validate_preferences_payload)
+    {
+        Ok(prefs) => (prefs, None),
+        Err(err) => (
+            UserPreferences::default(),
+            Some(format!(
+                "corrupt local preferences ({}): {}",
+                target.display(),
+                err.message
+            )),
+        ),
+    }
+}
+
+pub fn save_language_preference(lang: Lang, path: Option<&Path>) -> Result<()> {
+    let owned;
+    let target = match path {
+        Some(p) => p,
+        None => {
+            owned = preferences_path();
+            &owned
+        }
+    };
+    with_registry_lock(target, || {
+        let mut obj = match fs::read_to_string(target) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(map))
+                    if map.get("schema_version").and_then(|v| v.as_u64())
+                        == Some(u64::from(PREFERENCES_SCHEMA_VERSION)) =>
+                {
+                    map
+                }
+                _ => serde_json::Map::new(),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(err) => return Err(CoordinationError::new(err.to_string())),
+        };
+        obj.insert(
+            "schema_version".to_string(),
+            json!(PREFERENCES_SCHEMA_VERSION),
+        );
+        obj.insert("language".to_string(), json!(lang.as_str()));
+        atomic_write_json(target, &Value::Object(obj))
+    })
+}
+
 fn expand_resolved(raw: &str) -> PathBuf {
     resolve_clean_or_lexical(&expand_tilde(raw))
 }
@@ -234,6 +375,7 @@ pub fn load_config() -> (CoordConfig, Option<String>) {
     let mut config = CoordConfig {
         scan_roots: default_roots,
         scan_depth: DEFAULT_SCAN_DEPTH,
+        language: None,
         projects: Vec::new(),
         agents: BTreeMap::new(),
         terminal: TerminalConfig::default(),
@@ -302,6 +444,19 @@ pub fn load_config() -> (CoordConfig, Option<String>) {
         } else {
             warning = Some(format!(
                 "config key scan_depth must be an integer between 0 and 6 ({})",
+                path.display()
+            ));
+        }
+    }
+
+    if let Some(lang_val) = table.get("language") {
+        if let Some(raw) = lang_val.as_str()
+            && let Some(parsed) = LangSetting::parse(raw)
+        {
+            config.language = Some(parsed);
+        } else {
+            warning = Some(format!(
+                "config key language must be \"auto\", \"en\", or \"zh\" ({})",
                 path.display()
             ));
         }

@@ -13,7 +13,7 @@ When multiple AI coding agents (Claude Code, Codex, Pi, Antigravity, Qoder, or c
 
 - **Shared-worktree path-prefix leases**: Agents declare minimal repository-relative scopes (`--scope src/auth --scope tests/auth`). Overlapping writes in the same worktree block cleanly while non-overlapping paths proceed in parallel; partial grants (`held_scopes` vs `pending_scopes`) and live wait-cycle detection (`scope-wait-cycle`) prevent silent deadlocks.
 - **Managed worktrees & conflict-safe integration**: Pass `--worktree new` when tasks overlap or require an isolated test baseline. `coord finish --result completed` verifies scope boundaries, runs `git merge-tree --write-tree` in the Git object store without touching your working tree on conflict, records a crash-recoverable snapshot, and fast-forwards the target branch under the shared ledger lock; reclaim merged clean worktrees later via `coord worktrees prune`.
-- **Multi-project discovery & interactive TUI dashboard**: `coord dashboard` (`ratatui` + `crossterm`) aggregates active leases, archived history, corrupt ledger alerts, and residual worktrees across discovered repositories, with one-key session resume command copy (`c`), OSC 7577 Program Resume reporting, and terminal multiplexer integration (`rex`, `tmux`, or custom `config.toml` openers).
+- **Multi-project discovery & interactive TUI dashboard**: `coord dashboard` (`ratatui` + `crossterm`) aggregates active leases, archived history, corrupt ledger alerts, and residual worktrees across discovered repositories, with English/Chinese UI switching (`L`, `--lang`, `COORD_LANG`, or `language` in `config.toml`), version indicators in the header and `?` help view, one-key session resume command copy (`c`), OSC 7577 Program Resume reporting, and terminal multiplexer integration (`rex`, `tmux`, or custom `config.toml` openers).
 - **Zero runtime dependencies & bundled Agent Skill**: Single static-friendly Rust binary with `skills/coord` embedded at compile time (`coord skill install`).
 
 ## Requirements
@@ -89,16 +89,18 @@ See [`skills/coord/SKILL.md`](skills/coord/SKILL.md) and [`skills/coord/referenc
 
 Each repository's primary worktree stores its authoritative ledger in `.agent-coordination/` (override with `--state-dir` or `AGENT_COORDINATION_DIR`). Global discovery combines registered projects, optional config, and shallow scan roots (`~/Projects` when present, or `COORD_SCAN_ROOTS`):
 
-| Platform | Config (`COORD_CONFIG`) | Project Registry (`COORD_REGISTRY`) |
-| --- | --- | --- |
-| macOS / Linux | `${XDG_CONFIG_HOME:-~/.config}/coord/config.toml` | `${XDG_STATE_HOME:-~/.local/state}/coord/registry.json` |
-| Windows | `%APPDATA%\coord\config.toml` | `%LOCALAPPDATA%\coord\registry.json` |
+| Platform | Config (`COORD_CONFIG`) | Project Registry (`COORD_REGISTRY`) | Local Preferences (`COORD_PREFERENCES`) |
+| --- | --- | --- | --- |
+| macOS / Linux | `${XDG_CONFIG_HOME:-~/.config}/coord/config.toml` | `${XDG_STATE_HOME:-~/.local/state}/coord/registry.json` | `${XDG_STATE_HOME:-~/.local/state}/coord/preferences.json` |
+| Windows | `%APPDATA%\coord\config.toml` | `%LOCALAPPDATA%\coord\registry.json` | `%LOCALAPPDATA%\coord\preferences.json` |
 
 Example `config.toml`:
 
 ```toml
 scan_roots = ["~/Projects", "~/Work"]
 scan_depth = 2
+# Dashboard UI language: "auto" (default: follows system locale) | "en" | "zh"
+language = "auto"
 
 [[projects]]
 path = "~/dotfiles"

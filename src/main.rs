@@ -4,7 +4,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 use agent_coord::cli::{
-    Cli, Commands, ProjectsAction, SkillAction, SkillTargetArgs, WorktreesAction,
+    Cli, Commands, LangChoice, ProjectsAction, SkillAction, SkillTargetArgs, WorktreesAction,
 };
 use agent_coord::engine::{
     ListOptions, StartParams, UpdateParams, cleanup_command, finish_command, heartbeat_command,
@@ -252,7 +252,7 @@ fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
 
-        Commands::Dashboard { all, single } => {
+        Commands::Dashboard { all, single, lang } => {
             let mut resume_argv = vec!["coord".to_string()];
             if let Some(ref r) = cli.repo {
                 resume_argv.push("--repo".to_string());
@@ -269,6 +269,11 @@ fn execute(cli: Cli) -> Result<()> {
             if single {
                 resume_argv.push("--single".to_string());
             }
+            if let Some(l) = lang {
+                resume_argv.push("--lang".to_string());
+                resume_argv.push(l.as_str().to_string());
+            }
+            let cli_lang = lang.map(LangChoice::into_lang_setting);
             let explicit_state = cli.state_dir.as_ref().is_some_and(|s| !s.is_empty())
                 || std::env::var("AGENT_COORDINATION_DIR")
                     .ok()
@@ -280,11 +285,25 @@ fn execute(cli: Cli) -> Result<()> {
                 };
                 let repo = find_repo(&start)?;
                 let state_dir = resolve_state_dir(&repo, cli.state_dir.as_deref())?;
-                return run_dashboard(Some(state_dir), false, Some(repo), None, &resume_argv);
+                return run_dashboard(
+                    Some(state_dir),
+                    false,
+                    Some(repo),
+                    None,
+                    &resume_argv,
+                    cli_lang,
+                );
             }
             let (current_repo, current_state_dir) = try_current_repo(cli.repo.as_deref())?;
             let initial = if all { None } else { current_state_dir.clone() };
-            run_dashboard(current_state_dir, true, current_repo, initial, &resume_argv)
+            run_dashboard(
+                current_state_dir,
+                true,
+                current_repo,
+                initial,
+                &resume_argv,
+                cli_lang,
+            )
         }
 
         other => {
