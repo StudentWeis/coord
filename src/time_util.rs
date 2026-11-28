@@ -3,11 +3,11 @@ use crate::i18n::Lang;
 use chrono::{DateTime, Datelike, FixedOffset, Local, Offset, SecondsFormat, TimeZone, Utc};
 use std::str::FromStr;
 
-pub fn utc_now() -> DateTime<Utc> {
+pub(crate) fn utc_now() -> DateTime<Utc> {
     Utc::now()
 }
 
-pub fn display_offset(at: DateTime<Utc>) -> FixedOffset {
+pub(crate) fn display_offset(at: DateTime<Utc>) -> FixedOffset {
     if let Ok(raw) = std::env::var("COORD_TZ") {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("UTC") || trimmed.eq_ignore_ascii_case("Z") {
@@ -21,14 +21,14 @@ pub fn display_offset(at: DateTime<Utc>) -> FixedOffset {
     Local.from_utc_datetime(&at.naive_utc()).offset().fix()
 }
 
-pub fn format_time(value: DateTime<Utc>) -> String {
+pub(crate) fn format_time(value: DateTime<Utc>) -> String {
     let offset = display_offset(value);
     value
         .with_timezone(&offset)
         .to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-pub fn parse_time(value: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_time(value: &str) -> Result<DateTime<Utc>> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
         return Ok(parsed.with_timezone(&Utc));
     }
@@ -56,23 +56,27 @@ pub fn parse_time(value: &str) -> Result<DateTime<Utc>> {
     )))
 }
 
-pub fn local_date_dir(now: DateTime<Utc>) -> String {
+pub(crate) fn local_date_dir(now: DateTime<Utc>) -> String {
     let offset = display_offset(now);
     now.with_timezone(&offset).format("%Y-%m-%d").to_string()
 }
 
-pub fn session_timestamp_prefix(now: DateTime<Utc>) -> String {
+pub(crate) fn session_timestamp_prefix(now: DateTime<Utc>) -> String {
     let offset = display_offset(now);
     now.with_timezone(&offset)
         .format("%Y%m%dT%H%M%S")
         .to_string()
 }
 
-pub fn local_day_and_time(value: &str, now: DateTime<Utc>) -> (String, String) {
+pub(crate) fn local_day_and_time(value: &str, now: DateTime<Utc>) -> (String, String) {
     local_day_and_time_for(value, now, Lang::En)
 }
 
-pub fn local_day_and_time_for(value: &str, now: DateTime<Utc>, lang: Lang) -> (String, String) {
+pub(crate) fn local_day_and_time_for(
+    value: &str,
+    now: DateTime<Utc>,
+    lang: Lang,
+) -> (String, String) {
     let Ok(moment_utc) = parse_time(value) else {
         let unknown = match lang {
             Lang::En => "Unknown date",
@@ -102,11 +106,11 @@ pub fn local_day_and_time_for(value: &str, now: DateTime<Utc>, lang: Lang) -> (S
     (day_label, moment.format("%H:%M").to_string())
 }
 
-pub fn format_duration(started_at: &str, finished_at: &str, compact: bool) -> String {
+pub(crate) fn format_duration(started_at: &str, finished_at: &str, compact: bool) -> String {
     format_duration_for(started_at, finished_at, compact, Lang::En)
 }
 
-pub fn format_duration_for(
+pub(crate) fn format_duration_for(
     started_at: &str,
     finished_at: &str,
     compact: bool,
@@ -146,9 +150,8 @@ pub fn format_duration_for(
     if hours < 24 {
         return match (lang, compact, rem_minutes > 0) {
             (Lang::En, true, true) => format!("{hours}h{rem_minutes}m"),
-            (Lang::En, true, false) => format!("{hours}h"),
             (Lang::En, false, true) => format!("{hours}h {rem_minutes}m"),
-            (Lang::En, false, false) => format!("{hours}h"),
+            (Lang::En, _, false) => format!("{hours}h"),
             (Lang::Zh, true, true) => format!("{hours}时{rem_minutes}分"),
             (Lang::Zh, true, false) => format!("{hours}时"),
             (Lang::Zh, false, true) => format!("{hours} 小时 {rem_minutes} 分钟"),
@@ -159,9 +162,8 @@ pub fn format_duration_for(
     let rem_hours = hours % 24;
     match (lang, compact, rem_hours > 0) {
         (Lang::En, true, true) => format!("{days}d{rem_hours}h"),
-        (Lang::En, true, false) => format!("{days}d"),
         (Lang::En, false, true) => format!("{days}d {rem_hours}h"),
-        (Lang::En, false, false) => format!("{days}d"),
+        (Lang::En, _, false) => format!("{days}d"),
         (Lang::Zh, true, true) => format!("{days}天{rem_hours}时"),
         (Lang::Zh, true, false) => format!("{days}天"),
         (Lang::Zh, false, true) => format!("{days} 天 {rem_hours} 小时"),
@@ -169,11 +171,7 @@ pub fn format_duration_for(
     }
 }
 
-pub fn relative_time(value: &str, remaining: bool) -> String {
-    relative_time_for(value, remaining, Lang::En)
-}
-
-pub fn relative_time_for(value: &str, remaining: bool, lang: Lang) -> String {
+pub(crate) fn relative_time_for(value: &str, remaining: bool, lang: Lang) -> String {
     let Ok(parsed) = parse_time(value) else {
         return if value.is_empty() {
             "-".to_string()

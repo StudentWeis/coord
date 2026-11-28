@@ -11,12 +11,12 @@ use clap_complete::Shell;
     version,
     about = "Advisory coordination ledger, Git worktree integrator, and TUI dashboard for concurrent coding agents"
 )]
-pub struct Cli {
+pub(crate) struct Cli {
     /// Repository path; defaults to the current directory
     #[arg(long, global = true)]
     pub repo: Option<String>,
 
-    /// Coordination state directory; overrides AGENT_COORDINATION_DIR
+    /// Coordination state directory; overrides `AGENT_COORDINATION_DIR`
     #[arg(long, global = true)]
     pub state_dir: Option<String>,
 
@@ -25,7 +25,11 @@ pub struct Cli {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct HistoryFilterArgs {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI argument group models independent boolean display flags"
+)]
+pub(crate) struct HistoryFilterArgs {
     /// Filter history by final result
     #[arg(long, value_enum)]
     pub result: Option<ResultChoice>,
@@ -56,14 +60,14 @@ pub struct HistoryFilterArgs {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ResultChoice {
+pub(crate) enum ResultChoice {
     Completed,
     Abandoned,
     Superseded,
 }
 
 impl ResultChoice {
-    pub fn into_finish_result(self) -> FinishResult {
+    pub(crate) const fn into_finish_result(self) -> FinishResult {
         match self {
             Self::Completed => FinishResult::Completed,
             Self::Abandoned => FinishResult::Abandoned,
@@ -71,19 +75,19 @@ impl ResultChoice {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         self.into_finish_result().as_str()
     }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum StatusChoice {
+pub(crate) enum StatusChoice {
     Blocked,
     Working,
 }
 
 impl StatusChoice {
-    pub fn into_active_status(self) -> ActiveStatus {
+    pub(crate) const fn into_active_status(self) -> ActiveStatus {
         match self {
             Self::Blocked => ActiveStatus::Blocked,
             Self::Working => ActiveStatus::Working,
@@ -92,13 +96,13 @@ impl StatusChoice {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum WorktreeModeChoice {
+pub(crate) enum WorktreeModeChoice {
     Current,
     New,
 }
 
 impl WorktreeModeChoice {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Current => "current",
             Self::New => "new",
@@ -107,13 +111,13 @@ impl WorktreeModeChoice {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CorruptLocationChoice {
+pub(crate) enum CorruptLocationChoice {
     Active,
     History,
 }
 
 impl CorruptLocationChoice {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::History => "history",
@@ -122,14 +126,14 @@ impl CorruptLocationChoice {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum LangChoice {
+pub(crate) enum LangChoice {
     Auto,
     En,
     Zh,
 }
 
 impl LangChoice {
-    pub fn into_lang_setting(self) -> LangSetting {
+    pub(crate) const fn into_lang_setting(self) -> LangSetting {
         match self {
             Self::Auto => LangSetting::Auto,
             Self::En => LangSetting::En,
@@ -137,13 +141,13 @@ impl LangChoice {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         self.into_lang_setting().as_str()
     }
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Commands {
+pub(crate) enum Commands {
     /// List active sessions (and optional repository state or archived history)
     List {
         /// Emit machine-readable JSON
@@ -260,11 +264,11 @@ pub enum Commands {
         #[arg(long)]
         note: Option<String>,
 
-        /// Agent name; defaults to AGENT_NAME, configured markers, detected harness, or unknown
+        /// Agent name; defaults to `AGENT_NAME`, configured markers, detected harness, or unknown
         #[arg(long)]
         agent: Option<String>,
 
-        /// Native agent conversation ID; overrides AGENT_SESSION_ID and harness detection
+        /// Native agent conversation ID; overrides `AGENT_SESSION_ID` and harness detection
         #[arg(long)]
         agent_session_id: Option<String>,
 
@@ -388,7 +392,7 @@ pub enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum WorktreesAction {
+pub(crate) enum WorktreesAction {
     /// List residual managed worktrees and safe cleanup commands
     List,
     /// Safely remove merged, clean (reclaimable) managed worktrees and their session branches
@@ -400,7 +404,7 @@ pub enum WorktreesAction {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ProjectsAction {
+pub(crate) enum ProjectsAction {
     /// List discovered and registered projects
     List {
         /// Include missing registered projects
@@ -445,7 +449,7 @@ pub enum ProjectsAction {
 
 #[derive(Debug, Clone, Args)]
 #[command(group(ArgGroup::new("skill_target").args(["project", "claude", "dir"])))]
-pub struct SkillTargetArgs {
+pub(crate) struct SkillTargetArgs {
     /// Target `<repo>/.agents/skills/coord` in the current Git repository
     #[arg(long)]
     pub project: bool,
@@ -460,7 +464,7 @@ pub struct SkillTargetArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum SkillAction {
+pub(crate) enum SkillAction {
     /// Install or update the bundled coord skill (defaults to ~/.agents/skills/coord)
     Install {
         #[command(flatten)]
@@ -487,7 +491,7 @@ pub enum SkillAction {
 }
 
 impl Commands {
-    pub fn wants_json(&self) -> bool {
+    pub(crate) const fn wants_json(&self) -> bool {
         match self {
             Self::List { json, .. }
             | Self::History { json, .. }

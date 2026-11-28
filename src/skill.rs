@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SKILL_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const SKILL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_MARKER: &str = ".coord-skill-version";
 
 struct EmbeddedFile {
@@ -38,14 +38,17 @@ const EMBEDDED_SKILL_FILES: &[EmbeddedFile] = &[
 ];
 
 #[derive(Debug, Clone)]
-pub enum SkillTarget {
+pub(crate) enum SkillTarget {
     GlobalAgents,
     Project,
     Claude,
     Custom(String),
 }
 
-pub fn resolve_skill_target(target: &SkillTarget, explicit_repo: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn resolve_skill_target(
+    target: &SkillTarget,
+    explicit_repo: Option<&str>,
+) -> Result<PathBuf> {
     match target {
         SkillTarget::Custom(raw) => {
             if raw.trim().is_empty() {
@@ -75,9 +78,7 @@ pub fn resolve_skill_target(target: &SkillTarget, explicit_repo: Option<&str>) -
 }
 
 fn is_symlink_entry(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn remove_symlink_entry(path: &Path) -> Result<()> {
@@ -91,7 +92,7 @@ fn remove_symlink_entry(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn install_skill(target_dir: &Path, force: bool) -> Result<Value> {
+pub(crate) fn install_skill(target_dir: &Path, force: bool) -> Result<Value> {
     if is_symlink_entry(target_dir) {
         if !force {
             return Err(CoordinationError::new(format!(
@@ -122,11 +123,11 @@ pub fn install_skill(target_dir: &Path, force: bool) -> Result<Value> {
     }))
 }
 
-pub fn skill_status(target_dir: &Path) -> Result<Value> {
+pub(crate) fn skill_status(target_dir: &Path) -> Value {
     let is_symlink = is_symlink_entry(target_dir);
     let exists = target_dir.exists() || is_symlink;
     if !exists {
-        return Ok(json!({
+        return json!({
             "skill_action": "status",
             "target_dir": target_dir.to_string_lossy(),
             "installed": false,
@@ -136,7 +137,7 @@ pub fn skill_status(target_dir: &Path) -> Result<Value> {
             "up_to_date": false,
             "missing_files": EMBEDDED_SKILL_FILES.iter().map(|f| f.rel_path).collect::<Vec<_>>(),
             "modified_files": Vec::<&str>::new(),
-        }));
+        });
     }
 
     let installed_version = fs::read_to_string(target_dir.join(VERSION_MARKER))
@@ -160,7 +161,7 @@ pub fn skill_status(target_dir: &Path) -> Result<Value> {
     }
 
     let up_to_date = missing_files.is_empty() && modified_files.is_empty();
-    Ok(json!({
+    json!({
         "skill_action": "status",
         "target_dir": target_dir.to_string_lossy(),
         "installed": target_dir.join("SKILL.md").is_file(),
@@ -170,10 +171,10 @@ pub fn skill_status(target_dir: &Path) -> Result<Value> {
         "up_to_date": up_to_date,
         "missing_files": missing_files,
         "modified_files": modified_files,
-    }))
+    })
 }
 
-pub fn uninstall_skill(target_dir: &Path, force: bool) -> Result<Value> {
+pub(crate) fn uninstall_skill(target_dir: &Path, force: bool) -> Result<Value> {
     if is_symlink_entry(target_dir) {
         remove_symlink_entry(target_dir)?;
         return Ok(json!({

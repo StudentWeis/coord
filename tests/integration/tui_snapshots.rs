@@ -1,3 +1,4 @@
+use crate::TestResult;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -25,7 +26,8 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         while x < buf.area.width {
             let sym = buf[(x, y)].symbol();
             line.push_str(sym);
-            let step = agent_coord::tui::app::text_width(sym).max(1) as u16;
+            let step =
+                u16::try_from(agent_coord::tui::app::text_width(sym).max(1)).unwrap_or(u16::MAX);
             x = x.saturating_add(step);
         }
         lines.push(line.trim_end().to_string());
@@ -33,16 +35,11 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     lines.join("\n")
 }
 
-fn sample_app() -> DashboardApp {
-    let mut app = DashboardApp::new(None, true, None, None);
-    app.loaded = true;
-    app.updated = "12:00:00".to_string();
-
-    let state_a = "/repos/alpha/.agent-coordination".to_string();
-    app.projects = vec![ProjectSummary {
+fn sample_project_summary(state_dir: &str) -> ProjectSummary {
+    ProjectSummary {
         name: "alpha".to_string(),
         repo_root: "/repos/alpha".to_string(),
-        state_dir: state_a.clone(),
+        state_dir: state_dir.to_string(),
         pinned: true,
         last_seen_at: "2026-11-27T12:00:00+00:00".to_string(),
         sources: vec!["registry".to_string()],
@@ -57,84 +54,95 @@ fn sample_app() -> DashboardApp {
         residual_worktree_count: 1,
         error: String::new(),
         is_current: Some(true),
-    }];
+    }
+}
+
+fn sample_cached_data(state_dir: &str) -> CachedProjectData {
+    CachedProjectData {
+        sessions: vec![json!({
+            "session_id": "20261127T120000-11223344",
+            "agent": "codex",
+            "agent_session_id": "thread-abc",
+            "task": "Refactor authentication middleware",
+            "status": "working",
+            "write_scopes": ["src/auth/mod.rs", "src/auth/token.rs", "tests/auth"],
+            "held_scopes": ["src/auth/mod.rs", "tests/auth"],
+            "worktree": "/repos/alpha",
+            "branch": "main",
+            "started_at": "2026-11-27T11:50:00+00:00",
+            "updated_at": "2026-11-27T11:55:00+00:00",
+            "heartbeat_at": "2026-11-27T11:55:00+00:00",
+            "lease_expires_at": "2026-11-27T13:55:00+00:00",
+            "note": "Running integration checks",
+            "blocked_by": [],
+            "expired": false,
+            "project": "alpha",
+            "repo_root": "/repos/alpha",
+            "state_dir": state_dir,
+        })],
+        history: vec![json!({
+            "session_id": "20261127T100000-deadbeef",
+            "agent": "claude",
+            "agent_session_id": "conv-1",
+            "task": "Add rate limiter",
+            "status": "finished",
+            "result": "completed",
+            "summary": "Merged cleanly",
+            "write_scopes": ["src/rate_limit"],
+            "held_scopes": ["src/rate_limit"],
+            "worktree": "/repos/alpha",
+            "branch": "coord/20261127T100000-deadbeef",
+            "started_at": "2026-11-27T09:30:00+00:00",
+            "finished_at": "2026-11-27T10:00:00+00:00",
+            "project": "alpha",
+            "repo_root": "/repos/alpha",
+            "state_dir": "/repos/alpha/.agent-coordination",
+        })],
+        history_total: 1,
+        history_loaded: true,
+        corrupt: vec![CorruptEntry {
+            location: Some("active".to_string()),
+            file: "broken.json".to_string(),
+            error: "invalid JSON".to_string(),
+            project: Some("alpha".to_string()),
+            repo_root: Some("/repos/alpha".to_string()),
+            state_dir: Some("/repos/alpha/.agent-coordination".to_string()),
+        }],
+        residual_worktrees: vec![ResidualWorktree {
+            session_id: "20261127T100000-deadbeef".to_string(),
+            worktree_id: "20261127T100000-deadbeef".to_string(),
+            worktree: "/repos/alpha/.git/coord-worktrees/20261127T100000-deadbeef".to_string(),
+            branch: "coord/20261127T100000-deadbeef".to_string(),
+            project: "alpha".to_string(),
+            repo_root: "/repos/alpha".to_string(),
+            state_dir: "/repos/alpha/.agent-coordination".to_string(),
+            status: "reclaimable".to_string(),
+            status_label: "Reclaimable".to_string(),
+            dirty: false,
+            merged: Some(true),
+            task: "Add rate limiter".to_string(),
+            result: "completed".to_string(),
+            finished_at: "2026-11-27T10:00:00+00:00".to_string(),
+            integrated_commit: None,
+            target_worktree: "/repos/alpha".to_string(),
+            target_branch: Some("main".to_string()),
+            cleanup_command: Some("git worktree remove ...".to_string()),
+            inspect_command: "cd -- ...".to_string(),
+        }],
+    }
+}
+
+fn sample_app() -> DashboardApp {
+    let mut app = DashboardApp::new(None, true, None, None);
+    app.loaded = true;
+    app.updated = "12:00:00".to_string();
+
+    let state_a = "/repos/alpha/.agent-coordination".to_string();
+    app.projects = vec![sample_project_summary(&state_a)];
 
     let mut cache = BTreeMap::new();
-    cache.insert(
-        state_a.clone(),
-        CachedProjectData {
-            sessions: vec![json!({
-                "session_id": "20261127T120000-11223344",
-                "agent": "codex",
-                "agent_session_id": "thread-abc",
-                "task": "Refactor authentication middleware",
-                "status": "working",
-                "write_scopes": ["src/auth/mod.rs", "src/auth/token.rs", "tests/auth"],
-                "held_scopes": ["src/auth/mod.rs", "tests/auth"],
-                "worktree": "/repos/alpha",
-                "branch": "main",
-                "started_at": "2026-11-27T11:50:00+00:00",
-                "updated_at": "2026-11-27T11:55:00+00:00",
-                "heartbeat_at": "2026-11-27T11:55:00+00:00",
-                "lease_expires_at": "2026-11-27T13:55:00+00:00",
-                "note": "Running integration checks",
-                "blocked_by": [],
-                "expired": false,
-                "project": "alpha",
-                "repo_root": "/repos/alpha",
-                "state_dir": state_a,
-            })],
-            history: vec![json!({
-                "session_id": "20261127T100000-deadbeef",
-                "agent": "claude",
-                "agent_session_id": "conv-1",
-                "task": "Add rate limiter",
-                "status": "finished",
-                "result": "completed",
-                "summary": "Merged cleanly",
-                "write_scopes": ["src/rate_limit"],
-                "held_scopes": ["src/rate_limit"],
-                "worktree": "/repos/alpha",
-                "branch": "coord/20261127T100000-deadbeef",
-                "started_at": "2026-11-27T09:30:00+00:00",
-                "finished_at": "2026-11-27T10:00:00+00:00",
-                "project": "alpha",
-                "repo_root": "/repos/alpha",
-                "state_dir": "/repos/alpha/.agent-coordination",
-            })],
-            history_total: 1,
-            history_loaded: true,
-            corrupt: vec![CorruptEntry {
-                location: Some("active".to_string()),
-                file: "broken.json".to_string(),
-                error: "invalid JSON".to_string(),
-                project: Some("alpha".to_string()),
-                repo_root: Some("/repos/alpha".to_string()),
-                state_dir: Some("/repos/alpha/.agent-coordination".to_string()),
-            }],
-            residual_worktrees: vec![ResidualWorktree {
-                session_id: "20261127T100000-deadbeef".to_string(),
-                worktree_id: "20261127T100000-deadbeef".to_string(),
-                worktree: "/repos/alpha/.git/coord-worktrees/20261127T100000-deadbeef".to_string(),
-                branch: "coord/20261127T100000-deadbeef".to_string(),
-                project: "alpha".to_string(),
-                repo_root: "/repos/alpha".to_string(),
-                state_dir: "/repos/alpha/.agent-coordination".to_string(),
-                status: "reclaimable".to_string(),
-                status_label: "Reclaimable".to_string(),
-                dirty: false,
-                merged: Some(true),
-                task: "Add rate limiter".to_string(),
-                result: "completed".to_string(),
-                finished_at: "2026-11-27T10:00:00+00:00".to_string(),
-                integrated_commit: None,
-                target_worktree: "/repos/alpha".to_string(),
-                target_branch: Some("main".to_string()),
-                cleanup_command: Some("git worktree remove ...".to_string()),
-                inspect_command: "cd -- ...".to_string(),
-            }],
-        },
-    );
+    let cached = sample_cached_data(&state_a);
+    cache.insert(state_a, cached);
     app.project_cache = cache;
     app.apply_cached_view();
     app.select(0);
@@ -142,12 +150,12 @@ fn sample_app() -> DashboardApp {
 }
 
 #[test]
-fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
+fn renders_wide_sidebar_narrow_strip_and_interactive_modals() -> TestResult {
     let mut app = sample_app();
 
     // 1. Wide layout (>= 96 cols) renders Projects sidebar, Sessions, Details & scope tree
-    let mut wide_term = Terminal::new(TestBackend::new(120, 32)).unwrap();
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut wide_term = Terminal::new(TestBackend::new(120, 32))?;
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     let wide_screen = buffer_text(&wide_term);
     assert!(wide_screen.contains("Projects"));
     assert!(wide_screen.contains("Sessions · All"));
@@ -156,30 +164,30 @@ fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
     assert!(wide_screen.contains("src/auth/"));
 
     // 2. Narrow layout (< 96 cols) collapses sidebar into top `Projects:` strip
-    let mut narrow_term = Terminal::new(TestBackend::new(72, 24)).unwrap();
-    narrow_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut narrow_term = Terminal::new(TestBackend::new(72, 24))?;
+    narrow_term.draw(|f| view::draw(f, &mut app))?;
     let narrow_screen = buffer_text(&narrow_term);
     assert!(narrow_screen.contains("Projects:"));
     assert!(narrow_screen.contains("p Switch"));
 
     // 3. Too-small window guard
-    let mut tiny_term = Terminal::new(TestBackend::new(30, 8)).unwrap();
-    tiny_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut tiny_term = Terminal::new(TestBackend::new(30, 8))?;
+    tiny_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&tiny_term).contains("min 40x12"));
 
     // 4. Key navigation: switch to History ('l'), open worktrees ('w'), corrupt ('!'), picker ('p')
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
     assert!(app.history_view);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&wide_term).contains("Add rate limiter"));
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
     assert!(app.worktrees_open);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&wide_term).contains("Residual Worktrees (1)"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
     assert!(app.worktrees_confirm.is_some());
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&wide_term).contains("Reclaim coord/20261127T100000-deadbeef"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
     assert!(app.worktrees_confirm.is_none());
@@ -189,13 +197,13 @@ fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
     assert!(app.corrupt_open);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&wide_term).contains("Corrupt Ledger Records (1)"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)));
     assert!(app.project_picker_open);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
+    wide_term.draw(|f| view::draw(f, &mut app))?;
     assert!(buffer_text(&wide_term).contains("Switch Project"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
@@ -205,82 +213,16 @@ fn renders_wide_sidebar_narrow_strip_and_interactive_modals() {
     assert_eq!(app.focus, PaneFocus::Detail);
     assert!(app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
     assert_eq!(app.focus, PaneFocus::Projects);
+    Ok(())
 }
 
-#[test]
-fn version_visibility_and_live_chinese_english_switching() {
-    let mut app = sample_app();
-    let ver_tag = format!("v{VERSION}");
-
-    // 1. Wide layout (>= 80 cols) shows version in header without cluttering it with a language button
-    let mut wide_term = Terminal::new(TestBackend::new(120, 32)).unwrap();
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let wide_en = buffer_text(&wide_term);
-    assert!(wide_en.contains(&format!("COORD {ver_tag}")));
-    assert!(!wide_en.contains("L 中文"));
-    assert!(!wide_en.contains("L EN"));
-
-    // 2. Narrow layout (< 80 cols) hides version in header to save space, while help still shows it
-    let mut narrow_term = Terminal::new(TestBackend::new(72, 24)).unwrap();
-    narrow_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let narrow_en = buffer_text(&narrow_term);
-    assert!(narrow_en.contains("COORD ·"));
-    assert!(!narrow_en.contains(&ver_tag));
-
-    // 3. Help overlay renders two-column cheat sheet on wide screens and scrollable single-column on narrow screens
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
-    assert!(app.help_open);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let help_en = buffer_text(&wide_term);
-    assert!(help_en.contains(&format!("Help · coord {ver_tag}")));
-    assert!(help_en.contains("Navigation & Projects"));
-    assert!(help_en.contains("Actions & Settings"));
-    assert!(help_en.contains("[English]"));
-    assert!(help_en.contains("[On]"));
-
-    // Narrow help overlay keeps version title and supports scrolling
-    let mut short_narrow_term = Terminal::new(TestBackend::new(72, 14)).unwrap();
-    short_narrow_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let narrow_help = buffer_text(&short_narrow_term);
-    assert!(narrow_help.contains(&format!("Help · coord {ver_tag}")));
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)));
-    assert_eq!(app.help_offset, 1);
-
-    // Pressing 'm' and 'L' inside Help updates badges and switches to Chinese live
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
-    assert!(!app.motion);
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
-    assert_eq!(app.lang, Lang::Zh);
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let help_zh = buffer_text(&wide_term);
-    assert!(help_zh.contains(&format!("帮助 · coord {ver_tag}")));
-    assert!(help_zh.contains("导航与项目"));
-    assert!(help_zh.contains("操作与设置"));
-    assert!(help_zh.contains("界面语言"));
-    assert!(help_zh.contains("[中文]"));
-    assert!(help_zh.contains("[关]"));
-
-    // Clicking the 'L' row inside Help toggles back to English, then 'L' switches back to Chinese
-    let lang_region = app
-        .mouse_regions
-        .iter()
-        .find(|r| matches!(r.action, MouseAction::TriggerKey(KeyCode::Char('L'))))
-        .expect("help language row mouse region")
-        .clone();
-    assert!(app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: lang_region.x,
-        row: lang_region.y,
-        modifiers: KeyModifiers::NONE,
-    }));
-    assert_eq!(app.lang, Lang::En);
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
-    assert_eq!(app.lang, Lang::Zh);
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-
-    // 4. Main dashboard, modals, and details render in Chinese (without header language button)
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let wide_zh = buffer_text(&wide_term);
+fn assert_zh_dashboard_and_modals(
+    app: &mut DashboardApp,
+    wide_term: &mut Terminal<TestBackend>,
+    ver_tag: &str,
+) -> TestResult {
+    wide_term.draw(|f| view::draw(f, app))?;
+    let wide_zh = buffer_text(wide_term);
     assert!(wide_zh.contains(&format!("COORD {ver_tag}")));
     assert!(wide_zh.contains("[活跃 1]"));
     assert!(wide_zh.contains("历史 1"));
@@ -302,29 +244,161 @@ fn version_visibility_and_live_chinese_english_switching() {
 
     // Modals in Chinese
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)));
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&wide_term).contains("残留工作树（1）"));
-    assert!(buffer_text(&wide_term).contains("可回收"));
+    wide_term.draw(|f| view::draw(f, app))?;
+    assert!(buffer_text(wide_term).contains("残留工作树（1）"));
+    assert!(buffer_text(wide_term).contains("可回收"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&wide_term).contains("损坏的账本记录（1）"));
+    wide_term.draw(|f| view::draw(f, app))?;
+    assert!(buffer_text(wide_term).contains("损坏的账本记录（1）"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)));
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&wide_term).contains("切换项目"));
+    wide_term.draw(|f| view::draw(f, app))?;
+    assert!(buffer_text(wide_term).contains("切换项目"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
-    wide_term.draw(|f| view::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&wide_term).contains("放弃活跃租约？"));
+    wide_term.draw(|f| view::draw(f, app))?;
+    assert!(buffer_text(wide_term).contains("放弃活跃租约？"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    Ok(())
 }
 
 #[test]
-fn language_resolution_precedence_and_local_preferences_persistence() {
+fn version_visibility_and_live_chinese_english_switching() -> TestResult {
+    let mut app = sample_app();
+    let ver_tag = format!("v{VERSION}");
+
+    // 1. Wide layout (>= 80 cols) shows version in header without cluttering it with a language button
+    let mut wide_term = Terminal::new(TestBackend::new(120, 32))?;
+    wide_term.draw(|f| view::draw(f, &mut app))?;
+    let wide_en = buffer_text(&wide_term);
+    assert!(wide_en.contains(&format!("COORD {ver_tag}")));
+    assert!(!wide_en.contains("L 中文"));
+    assert!(!wide_en.contains("L EN"));
+
+    // 2. Narrow layout (< 80 cols) hides version in header to save space, while help still shows it
+    let mut narrow_term = Terminal::new(TestBackend::new(72, 24))?;
+    narrow_term.draw(|f| view::draw(f, &mut app))?;
+    let narrow_en = buffer_text(&narrow_term);
+    assert!(narrow_en.contains("COORD ·"));
+    assert!(!narrow_en.contains(&ver_tag));
+
+    // 3. Help overlay renders two-column cheat sheet on wide screens and scrollable single-column on narrow screens
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
+    assert!(app.help_open);
+    wide_term.draw(|f| view::draw(f, &mut app))?;
+    let help_en = buffer_text(&wide_term);
+    assert!(help_en.contains(&format!("Help · coord {ver_tag}")));
+    assert!(help_en.contains("Navigation & Projects"));
+    assert!(help_en.contains("Actions & Settings"));
+    assert!(help_en.contains("[English]"));
+    assert!(help_en.contains("[On]"));
+
+    // Narrow help overlay keeps version title and supports scrolling
+    let mut short_narrow_term = Terminal::new(TestBackend::new(72, 14))?;
+    short_narrow_term.draw(|f| view::draw(f, &mut app))?;
+    let narrow_help = buffer_text(&short_narrow_term);
+    assert!(narrow_help.contains(&format!("Help · coord {ver_tag}")));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)));
+    assert_eq!(app.help_offset, 1);
+
+    // Pressing 'm' and 'L' inside Help updates badges and switches to Chinese live
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+    assert!(!app.motion);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
+    assert_eq!(app.lang, Lang::Zh);
+    wide_term.draw(|f| view::draw(f, &mut app))?;
+    let help_zh = buffer_text(&wide_term);
+    assert!(help_zh.contains(&format!("帮助 · coord {ver_tag}")));
+    assert!(help_zh.contains("导航与项目"));
+    assert!(help_zh.contains("操作与设置"));
+    assert!(help_zh.contains("界面语言"));
+    assert!(help_zh.contains("[中文]"));
+    assert!(help_zh.contains("[关]"));
+
+    // Clicking the 'L' row inside Help toggles back to English, then 'L' switches back to Chinese
+    let (lang_x, lang_y) = app
+        .mouse_regions
+        .iter()
+        .find(|r| matches!(r.action, MouseAction::TriggerKey(KeyCode::Char('L'))))
+        .map(|r| (r.x, r.y))
+        .ok_or("help language row mouse region")?;
+    assert!(app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: lang_x,
+        row: lang_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.lang, Lang::En);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)));
+    assert_eq!(app.lang, Lang::Zh);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 4. Main dashboard, modals, and details render in Chinese (without header language button)
+    assert_zh_dashboard_and_modals(&mut app, &mut wide_term, &ver_tag)
+}
+
+fn assert_local_preferences_persistence() -> TestResult {
+    let tmp = TempDir::new()?;
+    let pref_path = tmp.path().join("state").join("preferences.json");
+
+    let (empty_prefs, warn) = load_preferences(Some(&pref_path));
+    assert_eq!(empty_prefs.language, None);
+    assert!(warn.is_none());
+    assert!(!pref_path.exists());
+
+    // Overridden session toggles in-memory only and does not write preferences.json
+    let mut overridden_app = DashboardApp::with_language(
+        None,
+        true,
+        None,
+        None,
+        Lang::En,
+        Some(LangSource::Config),
+        Some(pref_path.clone()),
+        Vec::new(),
+    );
+    overridden_app.toggle_language();
+    assert_eq!(overridden_app.lang, Lang::Zh);
+    assert!(overridden_app.action_message.contains("config.toml"));
+    assert!(!pref_path.exists());
+
+    // Normal session persists toggle to preferences.json
+    let mut app = DashboardApp::with_language(
+        None,
+        true,
+        None,
+        None,
+        Lang::En,
+        None,
+        Some(pref_path.clone()),
+        Vec::new(),
+    );
+    app.toggle_language();
+    assert_eq!(app.lang, Lang::Zh);
+    assert!(pref_path.exists());
+    let (reloaded, warn2) = load_preferences(Some(&pref_path));
+    assert!(warn2.is_none());
+    assert_eq!(reloaded.language, Some(Lang::Zh));
+
+    // Saving preserves valid schema and handles toggling back to English
+    save_language_preference(Lang::En, Some(&pref_path))?;
+    let (reloaded_en, _) = load_preferences(Some(&pref_path));
+    assert_eq!(reloaded_en.language, Some(Lang::En));
+
+    // Corrupt preferences file surfaces a warning rather than failing
+    fs::write(&pref_path, "{corrupt json")?;
+    let (corrupt_prefs, corrupt_warn) = load_preferences(Some(&pref_path));
+    assert_eq!(corrupt_prefs.language, None);
+    assert!(corrupt_warn.is_some());
+    Ok(())
+}
+
+#[test]
+fn language_resolution_precedence_and_local_preferences_persistence() -> TestResult {
     // System locale detection respects POSIX LC_ALL > LC_MESSAGES > LANG > LANGUAGE
     assert_eq!(
         detect_system_lang_from(Some("C"), None, Some("zh_CN.UTF-8"), None),
@@ -386,60 +460,7 @@ fn language_resolution_precedence_and_local_preferences_persistence() {
     assert_eq!(from_sys.lang, Lang::Zh);
     assert_eq!(from_sys.source, LangSource::SystemLocale);
 
-    // Local preferences file is never created on read, persists atomically on toggle,
-    // and is not mutated when language is overridden by CLI/env/config.
-    let tmp = TempDir::new().unwrap();
-    let pref_path = tmp.path().join("state").join("preferences.json");
-
-    let (empty_prefs, warn) = load_preferences(Some(&pref_path));
-    assert_eq!(empty_prefs.language, None);
-    assert!(warn.is_none());
-    assert!(!pref_path.exists());
-
-    // Overridden session toggles in-memory only and does not write preferences.json
-    let mut overridden_app = DashboardApp::with_language(
-        None,
-        true,
-        None,
-        None,
-        Lang::En,
-        Some(LangSource::Config),
-        Some(pref_path.clone()),
-        Vec::new(),
-    );
-    overridden_app.toggle_language();
-    assert_eq!(overridden_app.lang, Lang::Zh);
-    assert!(overridden_app.action_message.contains("config.toml"));
-    assert!(!pref_path.exists());
-
-    // Normal session persists toggle to preferences.json
-    let mut app = DashboardApp::with_language(
-        None,
-        true,
-        None,
-        None,
-        Lang::En,
-        None,
-        Some(pref_path.clone()),
-        Vec::new(),
-    );
-    app.toggle_language();
-    assert_eq!(app.lang, Lang::Zh);
-    assert!(pref_path.exists());
-    let (reloaded, warn2) = load_preferences(Some(&pref_path));
-    assert!(warn2.is_none());
-    assert_eq!(reloaded.language, Some(Lang::Zh));
-
-    // Saving preserves valid schema and handles toggling back to English
-    save_language_preference(Lang::En, Some(&pref_path)).unwrap();
-    let (reloaded_en, _) = load_preferences(Some(&pref_path));
-    assert_eq!(reloaded_en.language, Some(Lang::En));
-
-    // Corrupt preferences file surfaces a warning rather than failing
-    fs::write(&pref_path, "{corrupt json").unwrap();
-    let (corrupt_prefs, corrupt_warn) = load_preferences(Some(&pref_path));
-    assert_eq!(corrupt_prefs.language, None);
-    assert!(corrupt_warn.is_some());
+    assert_local_preferences_persistence()
 }
 
 fn find_text_pos(screen: &str, needle: &str) -> Option<(usize, usize)> {
@@ -453,16 +474,16 @@ fn find_text_pos(screen: &str, needle: &str) -> Option<(usize, usize)> {
 }
 
 #[test]
-fn three_column_layout_sidebar_toggle_and_stable_stacked_height() {
+fn three_column_layout_sidebar_toggle_and_stable_stacked_height() -> TestResult {
     let mut app = sample_app();
 
     // 1. Ultra-wide (>= 150 cols) renders Projects, Sessions, and Details side-by-side on the same top row
-    let mut ultrawide = Terminal::new(TestBackend::new(160, 32)).unwrap();
-    ultrawide.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut ultrawide = Terminal::new(TestBackend::new(160, 32))?;
+    ultrawide.draw(|f| view::draw(f, &mut app))?;
     let uw_screen = buffer_text(&ultrawide);
-    let (proj_y, proj_x) = find_text_pos(&uw_screen, "Projects").expect("Projects pane");
-    let (sess_y, sess_x) = find_text_pos(&uw_screen, "Sessions · All").expect("Sessions pane");
-    let (det_y, det_x) = find_text_pos(&uw_screen, "Details").expect("Details pane");
+    let (proj_y, proj_x) = find_text_pos(&uw_screen, "Projects").ok_or("Projects pane")?;
+    let (sess_y, sess_x) = find_text_pos(&uw_screen, "Sessions · All").ok_or("Sessions pane")?;
+    let (det_y, det_x) = find_text_pos(&uw_screen, "Details").ok_or("Details pane")?;
     assert_eq!(proj_y, sess_y);
     assert_eq!(sess_y, det_y);
     assert!(proj_x < sess_x && sess_x < det_x);
@@ -472,10 +493,10 @@ fn three_column_layout_sidebar_toggle_and_stable_stacked_height() {
 
     // 2. Medium-wide (120 cols) stacks Sessions over Details with fixed height regardless of row count,
     //    error banner, or inline filter editing
-    let mut med = Terminal::new(TestBackend::new(120, 32)).unwrap();
-    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut med = Terminal::new(TestBackend::new(120, 32))?;
+    med.draw(|f| view::draw(f, &mut app))?;
     let screen_one = buffer_text(&med);
-    let (det_y_one, _) = find_text_pos(&screen_one, "Details").expect("Details pane");
+    let (det_y_one, _) = find_text_pos(&screen_one, "Details").ok_or("Details pane")?;
 
     // Trigger both an action error and '/' filter editing simultaneously:
     // Details must NOT jump, and the inline filter prompt must remain visible inside Sessions!
@@ -483,9 +504,9 @@ fn three_column_layout_sidebar_toggle_and_stable_stacked_height() {
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)));
-    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    med.draw(|f| view::draw(f, &mut app))?;
     let screen_filtered = buffer_text(&med);
-    let (det_y_filtered, _) = find_text_pos(&screen_filtered, "Details").expect("Details pane");
+    let (det_y_filtered, _) = find_text_pos(&screen_filtered, "Details").ok_or("Details pane")?;
     assert_eq!(
         det_y_one, det_y_filtered,
         "Details pane must not jump when session count drops to 0 or error+filter are active"
@@ -502,26 +523,25 @@ fn three_column_layout_sidebar_toggle_and_stable_stacked_height() {
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)));
     assert!(app.sidebar_collapsed);
     assert_eq!(app.focus, PaneFocus::List);
-    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    med.draw(|f| view::draw(f, &mut app))?;
     let screen_collapsed = buffer_text(&med);
     let (c_sess_y, c_sess_x) =
-        find_text_pos(&screen_collapsed, "Sessions · All").expect("Sessions pane");
-    let (c_det_y, c_det_x) = find_text_pos(&screen_collapsed, "Details").expect("Details pane");
+        find_text_pos(&screen_collapsed, "Sessions · All").ok_or("Sessions pane")?;
+    let (c_det_y, c_det_x) = find_text_pos(&screen_collapsed, "Details").ok_or("Details pane")?;
     assert_eq!(
         c_sess_y, c_det_y,
         "Collapsing sidebar at 120 cols enables side-by-side panes"
     );
     assert!(c_sess_x < c_det_x);
+    Ok(())
 }
 
-#[test]
-fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
-    let mut app = sample_app();
-
-    // Add a blocked session plus multi-line note so we verify column alignment, waiting/ungranted scope tags,
-    // and word-wrapped details with preserved newlines.
+fn seed_rich_app_data(app: &mut DashboardApp) -> TestResult {
     let state_a = "/repos/alpha/.agent-coordination".to_string();
-    let cache_entry = app.project_cache.get_mut(&state_a).unwrap();
+    let cache_entry = app
+        .project_cache
+        .get_mut(&state_a)
+        .ok_or("alpha cache entry")?;
     cache_entry.sessions[0]["note"] =
         json!("First paragraph line\nSecond paragraph with middleware");
     cache_entry.sessions.push(json!({
@@ -545,7 +565,6 @@ fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
         "repo_root": "/repos/alpha",
         "state_dir": state_a,
     }));
-    // Also add 12 extra sessions to verify stateful scroll lookahead
     for i in 0..12 {
         cache_entry.sessions.push(json!({
             "session_id": format!("20261127T1210{i:02}-aaaa{i:04}"),
@@ -577,68 +596,17 @@ fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
     });
     app.apply_cached_view();
     app.select(0);
+    Ok(())
+}
 
-    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let screen = buffer_text(&term);
-
-    // 1. Blocked and working tasks align to the exact same start column
-    let (_, blocked_col) =
-        find_text_pos(&screen, "Blocked database migration").expect("blocked task");
-    let (_, working_col) =
-        find_text_pos(&screen, "Refactor authentication middleware").expect("working task");
-    assert_eq!(
-        blocked_col, working_col,
-        "Status column must have fixed width so task titles align vertically"
-    );
-
-    // 2. Details shows status summary, scope waiting tag, preserves newlines in notes,
-    //    and lays out Workspace & Timing side-by-side with Session Metadata on wide details
-    app.select(1); // select the working session with note & waiting scope
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let det_screen = buffer_text(&term);
-    assert!(det_screen.contains("token.rs (waiting)"));
-    assert!(det_screen.contains("First paragraph line"));
-    assert!(det_screen.contains("Second paragraph with middleware"));
-    let (ws_y, ws_x) = find_text_pos(&det_screen, "Workspace & Timing").expect("workspace heading");
-    let (meta_y, meta_x) =
-        find_text_pos(&det_screen, "Session Metadata").expect("metadata heading");
-    assert_eq!(
-        ws_y, meta_y,
-        "Wide Details should render Workspace & Metadata side-by-side"
-    );
-    assert!(ws_x < meta_x);
-    let (_, wt_val_col) = find_text_pos(&det_screen, "/repos/alpha").expect("worktree value");
-    let (_, br_col) = find_text_pos(&det_screen, "Branch:    main").expect("branch field");
-    let (_, hb_col) = find_text_pos(&det_screen, "Heartbeat: ").expect("heartbeat field");
-    assert_eq!(br_col, hb_col);
-    assert_eq!(wt_val_col, hb_col + 11);
-
-    // History Details tags ungranted scopes distinctly from previously held scopes
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let hist_screen = buffer_text(&term);
-    assert!(hist_screen.contains("unused (ungranted)"));
-    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
-
-    // 3. Stateful scroll preserves offset when stepping up within the visible viewport
-    for _ in 0..10 {
-        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        term.draw(|f| view::draw(f, &mut app)).unwrap();
-    }
-    let scroll_after_down = app.list_scroll;
-    assert!(scroll_after_down > 0);
-    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    assert_eq!(
-        app.list_scroll, scroll_after_down,
-        "Moving up by 1 within the viewport should not immediately scroll the list"
-    );
-
+fn assert_modals_and_narrow_overflow(
+    app: &mut DashboardApp,
+    term: &mut Terminal<TestBackend>,
+) -> TestResult {
     // 4. English two-column Help fits all entries without truncating "History filter / load all"
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let help_screen = buffer_text(&term);
+    term.draw(|f| view::draw(f, app))?;
+    let help_screen = buffer_text(term);
     assert!(help_screen.contains("History filter / load all"));
     assert!(help_screen.contains("Toggle project sidebar"));
     assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
@@ -646,20 +614,20 @@ fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
     // 5. All modals overlay dimmed background (header COORD stays rendered behind the modal)
     //    and Corrupt modal supports mouse click selection
     assert!(app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
-    term.draw(|f| view::draw(f, &mut app)).unwrap();
-    let corrupt_screen = buffer_text(&term);
+    term.draw(|f| view::draw(f, app))?;
+    let corrupt_screen = buffer_text(term);
     assert!(corrupt_screen.contains("COORD"));
     assert!(corrupt_screen.contains("Corrupt Ledger Records (2)"));
-    let second_corrupt = app
+    let (corrupt_x, corrupt_y) = app
         .mouse_regions
         .iter()
         .find(|r| matches!(r.action, MouseAction::SelectCorrupt(1)))
-        .expect("corrupt modal mouse region for second item")
-        .clone();
+        .map(|r| (r.x, r.y))
+        .ok_or("corrupt modal mouse region for second item")?;
     assert!(app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: second_corrupt.x,
-        row: second_corrupt.y,
+        column: corrupt_x,
+        row: corrupt_y,
         modifiers: KeyModifiers::NONE,
     }));
     assert_eq!(app.corrupt_selected, 1);
@@ -687,9 +655,76 @@ fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
             is_current: None,
         });
     }
-    let mut narrow = Terminal::new(TestBackend::new(64, 20)).unwrap();
-    narrow.draw(|f| view::draw(f, &mut app)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(64, 20))?;
+    narrow.draw(|f| view::draw(f, app))?;
     let narrow_screen = buffer_text(&narrow);
     assert!(narrow_screen.contains("Projects:"));
-    assert!(narrow_screen.contains("+"));
+    assert!(narrow_screen.contains('+'));
+    Ok(())
+}
+
+#[test]
+fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() -> TestResult {
+    let mut app = sample_app();
+    seed_rich_app_data(&mut app)?;
+
+    let mut term = Terminal::new(TestBackend::new(120, 32))?;
+    term.draw(|f| view::draw(f, &mut app))?;
+    let screen = buffer_text(&term);
+
+    // 1. Blocked and working tasks align to the exact same start column
+    let (_, blocked_col) =
+        find_text_pos(&screen, "Blocked database migration").ok_or("blocked task")?;
+    let (_, working_col) =
+        find_text_pos(&screen, "Refactor authentication middleware").ok_or("working task")?;
+    assert_eq!(
+        blocked_col, working_col,
+        "Status column must have fixed width so task titles align vertically"
+    );
+
+    // 2. Details shows status summary, scope waiting tag, preserves newlines in notes,
+    //    and lays out Workspace & Timing side-by-side with Session Metadata on wide details
+    app.select(1); // select the working session with note & waiting scope
+    term.draw(|f| view::draw(f, &mut app))?;
+    let det_screen = buffer_text(&term);
+    assert!(det_screen.contains("token.rs (waiting)"));
+    assert!(det_screen.contains("First paragraph line"));
+    assert!(det_screen.contains("Second paragraph with middleware"));
+    let (ws_y, ws_x) =
+        find_text_pos(&det_screen, "Workspace & Timing").ok_or("workspace heading")?;
+    let (meta_y, meta_x) =
+        find_text_pos(&det_screen, "Session Metadata").ok_or("metadata heading")?;
+    assert_eq!(
+        ws_y, meta_y,
+        "Wide Details should render Workspace & Metadata side-by-side"
+    );
+    assert!(ws_x < meta_x);
+    let (_, wt_val_col) = find_text_pos(&det_screen, "/repos/alpha").ok_or("worktree value")?;
+    let (_, br_col) = find_text_pos(&det_screen, "Branch:    main").ok_or("branch field")?;
+    let (_, hb_col) = find_text_pos(&det_screen, "Heartbeat: ").ok_or("heartbeat field")?;
+    assert_eq!(br_col, hb_col);
+    assert_eq!(wt_val_col, hb_col + 11);
+
+    // History Details tags ungranted scopes distinctly from previously held scopes
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+    term.draw(|f| view::draw(f, &mut app))?;
+    let hist_screen = buffer_text(&term);
+    assert!(hist_screen.contains("unused (ungranted)"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
+
+    // 3. Stateful scroll preserves offset when stepping up within the visible viewport
+    for _ in 0..10 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        term.draw(|f| view::draw(f, &mut app))?;
+    }
+    let scroll_after_down = app.list_scroll;
+    assert!(scroll_after_down > 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    term.draw(|f| view::draw(f, &mut app))?;
+    assert_eq!(
+        app.list_scroll, scroll_after_down,
+        "Moving up by 1 within the viewport should not immediately scroll the list"
+    );
+
+    assert_modals_and_narrow_overflow(&mut app, &mut term)
 }

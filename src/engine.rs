@@ -26,7 +26,7 @@ use std::thread;
 use std::time::Duration as StdDuration;
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ConflictEntry {
+pub(crate) struct ConflictEntry {
     pub severity: String,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,7 +43,7 @@ pub struct ConflictEntry {
     pub overlaps: Option<Vec<ScopeOverlap>>,
 }
 
-pub fn refresh_held_scopes(
+pub(crate) fn refresh_held_scopes(
     record: &mut ActiveRecord,
     previous: &[String],
     conflicts: &[ConflictEntry],
@@ -101,7 +101,7 @@ pub fn refresh_held_scopes(
     Ok(())
 }
 
-pub fn find_conflicts(
+pub(crate) fn find_conflicts(
     candidate: &ActiveRecord,
     records: &[ActiveRecord],
     corrupt: &[CorruptEntry],
@@ -162,7 +162,7 @@ pub fn find_conflicts(
     Ok(conflicts)
 }
 
-pub fn blocking_ids(conflicts: &[ConflictEntry]) -> Vec<String> {
+pub(crate) fn blocking_ids(conflicts: &[ConflictEntry]) -> Vec<String> {
     let set: BTreeSet<String> = conflicts
         .iter()
         .filter(|c| c.severity == "blocking")
@@ -171,11 +171,46 @@ pub fn blocking_ids(conflicts: &[ConflictEntry]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-pub fn has_blocking_conflict(conflicts: &[ConflictEntry]) -> bool {
+pub(crate) fn has_blocking_conflict(conflicts: &[ConflictEntry]) -> bool {
     conflicts.iter().any(|c| c.severity == "blocking")
 }
 
-pub fn scope_wait_cycle(
+fn visit_wait_cycle(
+    session_id: &str,
+    edges: &BTreeMap<String, Vec<ConflictEntry>>,
+    visited: &mut BTreeSet<String>,
+    path: &mut Vec<String>,
+    trail: &mut Vec<Value>,
+) -> Vec<Value> {
+    if let Some(pos) = path.iter().position(|id| id == session_id) {
+        return trail[pos..].to_vec();
+    }
+    if !visited.insert(session_id.to_string()) {
+        return Vec::new();
+    }
+    if let Some(outgoing) = edges.get(session_id) {
+        for edge in outgoing {
+            let Some(ref target_id) = edge.session_id else {
+                continue;
+            };
+            path.push(session_id.to_string());
+            trail.push(json!({
+                "session_id": session_id,
+                "blocked_by": target_id,
+                "overlaps": edge.overlaps.clone().unwrap_or_default(),
+            }));
+            let cycle = visit_wait_cycle(target_id, edges, visited, path, trail);
+            path.pop();
+            trail.pop();
+            if !cycle.is_empty() {
+                return cycle;
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn scope_wait_cycle(
     record: &ActiveRecord,
     records: &[ActiveRecord],
     now: DateTime<Utc>,
@@ -198,45 +233,10 @@ pub fn scope_wait_cycle(
         edges.insert(item.session_id.clone(), item_conflicts);
     }
 
-    fn visit(
-        session_id: &str,
-        edges: &BTreeMap<String, Vec<ConflictEntry>>,
-        visited: &mut BTreeSet<String>,
-        path: &mut Vec<String>,
-        trail: &mut Vec<Value>,
-    ) -> Vec<Value> {
-        if let Some(pos) = path.iter().position(|id| id == session_id) {
-            return trail[pos..].to_vec();
-        }
-        if !visited.insert(session_id.to_string()) {
-            return Vec::new();
-        }
-        if let Some(outgoing) = edges.get(session_id) {
-            for edge in outgoing {
-                let Some(ref target_id) = edge.session_id else {
-                    continue;
-                };
-                path.push(session_id.to_string());
-                trail.push(json!({
-                    "session_id": session_id,
-                    "blocked_by": target_id,
-                    "overlaps": edge.overlaps.clone().unwrap_or_default(),
-                }));
-                let cycle = visit(target_id, edges, visited, path, trail);
-                path.pop();
-                trail.pop();
-                if !cycle.is_empty() {
-                    return cycle;
-                }
-            }
-        }
-        Vec::new()
-    }
-
     let mut visited = BTreeSet::new();
     let mut path = Vec::new();
     let mut trail = Vec::new();
-    Ok(visit(
+    Ok(visit_wait_cycle(
         &record.session_id,
         &edges,
         &mut visited,
@@ -255,7 +255,7 @@ fn was_conflict_blocked(record: &ActiveRecord) -> bool {
                 .is_some_and(|ws| ws.phase == WorkspacePhase::Preparing))
 }
 
-pub fn prepare_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<()> {
+pub(crate) fn prepare_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<()> {
     let Some(ref ws) = record.workspace else {
         return Ok(());
     };
@@ -419,14 +419,14 @@ fn resume_workspace(
         ));
     }
 
-    record.worktree = old.worktree.clone();
-    record.branch = old.branch.clone();
+    record.worktree.clone_from(&old.worktree);
+    record.branch.clone_from(&old.branch);
     record.resumed_from = Some(previous_id.to_string());
     record.workspace = Some(workspace.clone());
     Ok(())
 }
 
-pub fn integration_conflicts(
+pub(crate) fn integration_conflicts(
     record: &ActiveRecord,
     records: &[ActiveRecord],
 ) -> Result<Vec<ConflictEntry>> {
@@ -481,10 +481,234 @@ pub fn integration_conflicts(
     Ok(conflicts)
 }
 
-fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<()> {
-    let Some(workspace) = record.workspace.clone() else {
-        return Ok(());
+fn verify_clean_worktree(path: &Path, branch: &str, is_source: bool) -> Result<()> {
+    require_worktree(path, branch)?;
+    if !git_run(
+        path,
+        &["status", "--porcelain", "--untracked-files=all"],
+        None,
+    )?
+    .is_empty()
+    {
+        return Err(CoordinationError::with_code(
+            if is_source {
+                "integration-source-dirty"
+            } else {
+                "integration-target-dirty"
+            },
+            format!(
+                "coordinate ready changes or wait for a clean worktree: {}",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ] {
+        let marker_path = git_run(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-path", marker],
+            None,
+        )?;
+        if Path::new(&marker_path).exists() {
+            return Err(CoordinationError::new(format!(
+                "Git operation in progress: {} ({marker})",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_integrated_commit(
+    target: &Path,
+    tip: &str,
+    target_tip: &str,
+    source_commit: Option<&str>,
+    integrated_commit: &str,
+) -> Result<()> {
+    let verified = git_run(
+        target,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{integrated_commit}^{{commit}}"),
+        ],
+        None,
+    )?;
+    if verified != integrated_commit {
+        return Err(CoordinationError::new(
+            "recorded integration is not a commit identity",
+        ));
+    }
+    if let Some(sc) = source_commit
+        && tip != sc
+    {
+        return Err(CoordinationError::new(
+            "source commit changed after integration",
+        ));
+    }
+    git_run(
+        target,
+        &["merge-base", "--is-ancestor", tip, integrated_commit],
+        None,
+    )?;
+    git_run(
+        target,
+        &["merge-base", "--is-ancestor", integrated_commit, target_tip],
+        None,
+    )?;
+    Ok(())
+}
+
+fn resolve_integration_plan(
+    target: &Path,
+    workspace: &ManagedWorkspace,
+    tip: &str,
+    target_tip: &str,
+    existing_pending: Option<&PendingIntegration>,
+) -> Result<(String, Option<String>)> {
+    if let Some(pending) = existing_pending {
+        if tip != pending.source_commit {
+            return Err(CoordinationError::new(
+                "source commit changed since integration was prepared",
+            ));
+        }
+        git_run(
+            target,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                tip,
+                &pending.integrated_commit,
+            ],
+            None,
+        )?;
+        git_run(
+            target,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &pending.target_base,
+                &pending.integrated_commit,
+            ],
+            None,
+        )?;
+        if !is_ancestor(target, &pending.integrated_commit, target_tip)?
+            && target_tip != pending.target_base
+        {
+            return Err(CoordinationError::new(
+                "target changed without the prepared integration commit",
+            ));
+        }
+        Ok((
+            pending.target_base.clone(),
+            Some(pending.integrated_commit.clone()),
+        ))
+    } else if is_ancestor(target, tip, target_tip)? {
+        if tip != workspace.base_commit {
+            return Err(CoordinationError::with_code(
+                "integration-snapshot-unknown",
+                "target already contains the source, but no integration snapshot was recorded",
+                None,
+            ));
+        }
+        Ok((target_tip.to_string(), Some(target_tip.to_string())))
+    } else {
+        Ok((target_tip.to_string(), None))
+    }
+}
+
+fn verify_held_scope_changes(
+    source: &Path,
+    target: &Path,
+    target_base: &str,
+    tip: &str,
+    held_scopes: &[String],
+) -> Result<()> {
+    let contribution_base = git_run(source, &["merge-base", target_base, tip], None)?;
+    let changed = git_run(
+        source,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &contribution_base,
+            tip,
+        ],
+        None,
+    )?;
+    let ignore_case = ignores_case(source) && ignores_case(target);
+    let outside: Vec<&str> = changed
+        .split('\0')
+        .filter(|name| {
+            !name.is_empty()
+                && !held_scopes
+                    .iter()
+                    .any(|scope| scope_contains(scope, name, ignore_case))
+        })
+        .collect();
+    if !outside.is_empty() {
+        return Err(CoordinationError::new(format!(
+            "committed changes outside held scope: {outside:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn create_integration_commit(
+    target: &Path,
+    target_tip: &str,
+    tip: &str,
+    source_branch: &str,
+    task: &str,
+) -> Result<String> {
+    let tree_out = match git_run(
+        target,
+        &["merge-tree", "--write-tree", target_tip, tip],
+        None,
+    ) {
+        Ok(out) => out,
+        Err(err)
+            if err.code == "git-error"
+                && err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("returncode"))
+                    .and_then(Value::as_i64)
+                    == Some(1) =>
+        {
+            return Err(CoordinationError::with_code(
+                "merge-conflict",
+                err.message,
+                Some(json!({
+                    "source_commit": tip,
+                    "target_commit": target_tip,
+                })),
+            ));
+        }
+        Err(err) => return Err(err),
     };
+    let tree = tree_out.lines().next().unwrap_or("").trim();
+    let message = format!("Integrate {source_branch}: {task}\n");
+    git_run(
+        target,
+        &["commit-tree", tree, "-p", target_tip, "-p", tip],
+        Some(&message),
+    )
+}
+
+fn verify_integration_preconditions(
+    record: &ActiveRecord,
+    workspace: &ManagedWorkspace,
+    store: &StateStore,
+) -> Result<(PathBuf, PathBuf, String)> {
     if workspace.phase == WorkspacePhase::Preparing {
         return Err(CoordinationError::with_code(
             "workspace-creation-incomplete",
@@ -497,53 +721,11 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
     let source_branch = record
         .branch
         .as_deref()
-        .ok_or_else(|| CoordinationError::new("managed workspace lacks branch"))?;
+        .ok_or_else(|| CoordinationError::new("managed workspace lacks branch"))?
+        .to_string();
 
-    for (path, branch, is_source) in [
-        (&source, source_branch, true),
-        (&target, workspace.target_branch.as_str(), false),
-    ] {
-        require_worktree(path, branch)?;
-        if !git_run(
-            path,
-            &["status", "--porcelain", "--untracked-files=all"],
-            None,
-        )?
-        .is_empty()
-        {
-            return Err(CoordinationError::with_code(
-                if is_source {
-                    "integration-source-dirty"
-                } else {
-                    "integration-target-dirty"
-                },
-                format!(
-                    "coordinate ready changes or wait for a clean worktree: {}",
-                    path.display()
-                ),
-                None,
-            ));
-        }
-        for marker in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-        ] {
-            let marker_path = git_run(
-                path,
-                &["rev-parse", "--path-format=absolute", "--git-path", marker],
-                None,
-            )?;
-            if Path::new(&marker_path).exists() {
-                return Err(CoordinationError::new(format!(
-                    "Git operation in progress: {} ({marker})",
-                    path.display()
-                )));
-            }
-        }
-    }
+    verify_clean_worktree(&source, &source_branch, true)?;
+    verify_clean_worktree(&target, &workspace.target_branch, false)?;
     require_same_repository(&source, &target)?;
 
     let (records, corrupt) = store.load_active(Some(&record.session_id))?;
@@ -560,6 +742,52 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
             Some(json!(conflicts)),
         ));
     }
+    Ok((source, target, source_branch))
+}
+
+fn fast_forward_integration_target(
+    target: &Path,
+    target_branch: &str,
+    target_tip: &str,
+    integrated_oid: &str,
+    already_integrated: bool,
+) -> Result<()> {
+    if !already_integrated {
+        if git_run(target, &["symbolic-ref", "--short", "HEAD"], None)? != target_branch {
+            return Err(CoordinationError::new(
+                "target branch changed during integration",
+            ));
+        }
+        if git_run(target, &["rev-parse", "HEAD"], None)? != target_tip {
+            return Err(CoordinationError::new(
+                "target HEAD changed during integration; retry finish",
+            ));
+        }
+        git_run(
+            target,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                integrated_oid,
+            ],
+            None,
+        )?;
+    }
+    git_run(
+        target,
+        &["merge-base", "--is-ancestor", integrated_oid, "HEAD"],
+        None,
+    )?;
+    Ok(())
+}
+
+fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<()> {
+    let Some(workspace) = record.workspace.clone() else {
+        return Ok(());
+    };
+    let (source, target, source_branch) =
+        verify_integration_preconditions(record, &workspace, store)?;
 
     let tip = git_run(&source, &["rev-parse", "HEAD"], None)?;
     git_run(
@@ -574,43 +802,13 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
         ref integrated_commit,
     } = workspace.phase
     {
-        let verified = git_run(
+        return verify_integrated_commit(
             &target,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{integrated_commit}^{{commit}}"),
-            ],
-            None,
-        )?;
-        if verified != *integrated_commit {
-            return Err(CoordinationError::new(
-                "recorded integration is not a commit identity",
-            ));
-        }
-        if let Some(sc) = source_commit
-            && &tip != sc
-        {
-            return Err(CoordinationError::new(
-                "source commit changed after integration",
-            ));
-        }
-        git_run(
-            &target,
-            &["merge-base", "--is-ancestor", &tip, integrated_commit],
-            None,
-        )?;
-        git_run(
-            &target,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                integrated_commit,
-                &target_tip,
-            ],
-            None,
-        )?;
-        return Ok(());
+            &tip,
+            &target_tip,
+            source_commit.as_deref(),
+            integrated_commit,
+        );
     }
 
     let existing_pending = match &workspace.phase {
@@ -620,55 +818,13 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
         _ => None,
     };
 
-    let (target_base, mut integrated) = if let Some(ref pending) = existing_pending {
-        if tip != pending.source_commit {
-            return Err(CoordinationError::new(
-                "source commit changed since integration was prepared",
-            ));
-        }
-        git_run(
-            &target,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                &tip,
-                &pending.integrated_commit,
-            ],
-            None,
-        )?;
-        git_run(
-            &target,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                &pending.target_base,
-                &pending.integrated_commit,
-            ],
-            None,
-        )?;
-        if !is_ancestor(&target, &pending.integrated_commit, &target_tip)?
-            && target_tip != pending.target_base
-        {
-            return Err(CoordinationError::new(
-                "target changed without the prepared integration commit",
-            ));
-        }
-        (
-            pending.target_base.clone(),
-            Some(pending.integrated_commit.clone()),
-        )
-    } else if is_ancestor(&target, &tip, &target_tip)? {
-        if tip != workspace.base_commit {
-            return Err(CoordinationError::with_code(
-                "integration-snapshot-unknown",
-                "target already contains the source, but no integration snapshot was recorded",
-                None,
-            ));
-        }
-        (target_tip.clone(), Some(target_tip.clone()))
-    } else {
-        (target_tip.clone(), None)
-    };
+    let (target_base, integrated) = resolve_integration_plan(
+        &target,
+        &workspace,
+        &tip,
+        &target_tip,
+        existing_pending.as_ref(),
+    )?;
 
     let already_integrated = match &integrated {
         Some(ic) => is_ancestor(&target, ic, &target_tip)?,
@@ -676,82 +832,22 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
     };
 
     if !already_integrated {
-        let contribution_base = git_run(&source, &["merge-base", &target_base, &tip], None)?;
-        let changed = git_run(
-            &source,
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &contribution_base,
-                &tip,
-            ],
-            None,
-        )?;
-        let ignore_case = ignores_case(&source) && ignores_case(&target);
-        let outside: Vec<&str> = changed
-            .split('\0')
-            .filter(|name| {
-                !name.is_empty()
-                    && !record
-                        .held_scopes
-                        .iter()
-                        .any(|scope| scope_contains(scope, name, ignore_case))
-            })
-            .collect();
-        if !outside.is_empty() {
-            return Err(CoordinationError::new(format!(
-                "committed changes outside held scope: {outside:?}"
-            )));
+        verify_held_scope_changes(&source, &target, &target_base, &tip, &record.held_scopes)?;
+    }
+
+    let integrated_oid = match integrated {
+        Some(oid) => oid,
+        None => {
+            create_integration_commit(&target, &target_tip, &tip, &source_branch, &record.task)?
         }
-    }
-
-    if integrated.is_none() {
-        let tree_out = match git_run(
-            &target,
-            &["merge-tree", "--write-tree", &target_tip, &tip],
-            None,
-        ) {
-            Ok(out) => out,
-            Err(err)
-                if err.code == "git-error"
-                    && err
-                        .details
-                        .as_ref()
-                        .and_then(|d| d.get("returncode"))
-                        .and_then(|c| c.as_i64())
-                        == Some(1) =>
-            {
-                return Err(CoordinationError::with_code(
-                    "merge-conflict",
-                    err.message,
-                    Some(json!({
-                        "source_commit": tip,
-                        "target_commit": target_tip,
-                    })),
-                ));
-            }
-            Err(err) => return Err(err),
-        };
-        let tree = tree_out.lines().next().unwrap_or("").trim();
-        let message = format!("Integrate {source_branch}: {}\n", record.task);
-        let commit_oid = git_run(
-            &target,
-            &["commit-tree", tree, "-p", &target_tip, "-p", &tip],
-            Some(&message),
-        )?;
-        integrated = Some(commit_oid);
-    }
-
-    let integrated_oid = integrated.unwrap();
+    };
 
     if existing_pending.is_none() {
         if let Some(ref mut ws_mut) = record.workspace {
             ws_mut.phase = WorkspacePhase::Ready {
                 pending_integration: Some(PendingIntegration {
                     source_commit: tip.clone(),
-                    target_base: target_base.clone(),
+                    target_base,
                     integrated_commit: integrated_oid.clone(),
                 }),
             };
@@ -759,34 +855,12 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
         store.save_active(record)?;
     }
 
-    if !already_integrated {
-        if git_run(&target, &["symbolic-ref", "--short", "HEAD"], None)? != workspace.target_branch
-        {
-            return Err(CoordinationError::new(
-                "target branch changed during integration",
-            ));
-        }
-        if git_run(&target, &["rev-parse", "HEAD"], None)? != target_tip {
-            return Err(CoordinationError::new(
-                "target HEAD changed during integration; retry finish",
-            ));
-        }
-        git_run(
-            &target,
-            &[
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                &integrated_oid,
-            ],
-            None,
-        )?;
-    }
-
-    git_run(
+    fast_forward_integration_target(
         &target,
-        &["merge-base", "--is-ancestor", &integrated_oid, "HEAD"],
-        None,
+        &workspace.target_branch,
+        &target_tip,
+        &integrated_oid,
+        already_integrated,
     )?;
 
     if let Some(ref mut ws_mut) = record.workspace {
@@ -799,7 +873,7 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
     Ok(())
 }
 
-pub struct StartParams {
+pub(crate) struct StartParams {
     pub task: String,
     pub scopes: Vec<String>,
     pub note: Option<String>,
@@ -811,8 +885,78 @@ pub struct StartParams {
     pub lease_minutes: i64,
 }
 
-pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Result<Value> {
-    let now = utc_now();
+fn try_retry_preparing_session(
+    session_id: &str,
+    worktree_mode: &str,
+    task: &str,
+    scopes: &[String],
+    repo: &Path,
+    store: &StateStore,
+) -> Result<Value> {
+    let mut existing = store.load_one(session_id)?;
+    let is_matching_retry = worktree_mode == "new"
+        && existing.workspace.as_ref().is_some_and(|ws| {
+            ws.phase == WorkspacePhase::Preparing && same_path(Path::new(&ws.target_worktree), repo)
+        })
+        && existing.task == task
+        && existing.write_scopes == scopes;
+    if !is_matching_retry {
+        return Err(CoordinationError::new(format!(
+            "active session already exists: {session_id}"
+        )));
+    }
+    let (records, corrupt) = store.load_active(Some(session_id))?;
+    let now_inner = utc_now();
+    let conflicts = find_conflicts(&existing, &records, &corrupt, now_inner)?;
+    if has_blocking_conflict(&conflicts) {
+        return Err(CoordinationError::new(format!(
+            "session {session_id} is blocked; resolve conflicts first"
+        )));
+    }
+    existing.renew_lease(now_inner)?;
+    existing.status = ActiveStatus::Working;
+    let prev = existing.held_scopes.clone();
+    refresh_held_scopes(&mut existing, &prev, &conflicts)?;
+    prepare_workspace(&mut existing, store)?;
+    Ok(json!({
+        "record": existing,
+        "conflicts": conflicts,
+        "state_dir": store.root.to_string_lossy(),
+    }))
+}
+
+fn attach_new_worktree_plan(
+    record: &mut ActiveRecord,
+    repo: &Path,
+    branch: Option<String>,
+) -> Result<()> {
+    let Some(target_branch) = branch else {
+        return Err(CoordinationError::new(
+            "new worktrees require a named target branch",
+        ));
+    };
+    let base_commit = git_run(repo, &["rev-parse", "HEAD"], None)?;
+    let common = git_common_dir(repo)?;
+    record.workspace = Some(ManagedWorkspace {
+        target_worktree: repo.to_string_lossy().into_owned(),
+        target_branch,
+        base_commit,
+        phase: WorkspacePhase::Preparing,
+    });
+    record.worktree = common
+        .join("coord-worktrees")
+        .join(&record.session_id)
+        .to_string_lossy()
+        .into_owned();
+    record.branch = Some(format!("coord/{}", record.session_id));
+    Ok(())
+}
+
+fn validate_start_inputs(
+    params: &StartParams,
+    repo: &Path,
+    now: DateTime<Utc>,
+) -> Result<(Vec<String>, u32, String, String)> {
     if params.resume_from.is_some() && params.worktree_mode != "current" {
         return Err(CoordinationError::new(
             "--resume-from cannot be combined with --worktree new",
@@ -829,7 +973,8 @@ pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Re
             "--lease-minutes must be between 1 and 1440",
         ));
     }
-    let lease_minutes = params.lease_minutes as u32;
+    let lease_minutes = u32::try_from(params.lease_minutes)
+        .map_err(|_| CoordinationError::new("--lease-minutes must be between 1 and 1440"))?;
     let session_id = match params.session_id {
         Some(ref id) => validate_session_id(id)?.to_string(),
         None => generate_session_id(now)?,
@@ -838,6 +983,12 @@ pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Re
     if task.is_empty() {
         return Err(CoordinationError::new("task cannot be empty"));
     }
+    Ok((scopes, lease_minutes, session_id, task))
+}
+
+pub(crate) fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Result<Value> {
+    let now = utc_now();
+    let (scopes, lease_minutes, session_id, task) = validate_start_inputs(&params, repo, now)?;
 
     let branch = {
         let b = git_output(repo, &["branch", "--show-current"]);
@@ -875,60 +1026,19 @@ pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Re
     };
 
     if params.worktree_mode == "new" {
-        let Some(target_branch) = branch else {
-            return Err(CoordinationError::new(
-                "new worktrees require a named target branch",
-            ));
-        };
-        let base_commit = git_run(repo, &["rev-parse", "HEAD"], None)?;
-        let common = git_common_dir(repo)?;
-        record.workspace = Some(ManagedWorkspace {
-            target_worktree: repo.to_string_lossy().into_owned(),
-            target_branch,
-            base_commit,
-            phase: WorkspacePhase::Preparing,
-        });
-        record.worktree = common
-            .join("coord-worktrees")
-            .join(&session_id)
-            .to_string_lossy()
-            .into_owned();
-        record.branch = Some(format!("coord/{session_id}"));
+        attach_new_worktree_plan(&mut record, repo, branch)?;
     }
 
     store.with_lock(true, || {
         if store.has_active(&session_id)? {
-            let mut existing = store.load_one(&session_id)?;
-            let is_matching_retry = params.worktree_mode == "new"
-                && existing.workspace.as_ref().is_some_and(|ws| {
-                    ws.phase == WorkspacePhase::Preparing
-                        && same_path(Path::new(&ws.target_worktree), repo)
-                })
-                && existing.task == record.task
-                && existing.write_scopes == scopes;
-            if is_matching_retry {
-                let (records, corrupt) = store.load_active(Some(&session_id))?;
-                let now_inner = utc_now();
-                let conflicts = find_conflicts(&existing, &records, &corrupt, now_inner)?;
-                if has_blocking_conflict(&conflicts) {
-                    return Err(CoordinationError::new(format!(
-                        "session {session_id} is blocked; resolve conflicts first"
-                    )));
-                }
-                existing.renew_lease(now_inner)?;
-                existing.status = ActiveStatus::Working;
-                let prev = existing.held_scopes.clone();
-                refresh_held_scopes(&mut existing, &prev, &conflicts)?;
-                prepare_workspace(&mut existing, store)?;
-                return Ok(json!({
-                    "record": existing,
-                    "conflicts": conflicts,
-                    "state_dir": store.root.to_string_lossy(),
-                }));
-            }
-            return Err(CoordinationError::new(format!(
-                "active session already exists: {session_id}"
-            )));
+            return try_retry_preparing_session(
+                &session_id,
+                &params.worktree_mode,
+                &record.task,
+                &scopes,
+                repo,
+                store,
+            );
         }
         if store.has_any_history_file(&session_id)? {
             return Err(CoordinationError::new(format!(
@@ -959,7 +1069,7 @@ pub fn start_command(params: StartParams, repo: &Path, store: &StateStore) -> Re
     })
 }
 
-pub struct UpdateParams {
+pub(crate) struct UpdateParams {
     pub id: String,
     pub task: Option<String>,
     pub replace_scopes: Option<Vec<String>>,
@@ -969,7 +1079,7 @@ pub struct UpdateParams {
     pub status: Option<ActiveStatus>,
 }
 
-pub fn update_command(params: UpdateParams, store: &StateStore) -> Result<Value> {
+pub(crate) fn update_command(params: UpdateParams, store: &StateStore) -> Result<Value> {
     if params.replace_scopes.is_some()
         && (params.add_scopes.is_some() || params.remove_scopes.is_some())
     {
@@ -1053,7 +1163,11 @@ pub fn update_command(params: UpdateParams, store: &StateStore) -> Result<Value>
     })
 }
 
-pub fn heartbeat_command(id: &str, note: Option<String>, store: &StateStore) -> Result<Value> {
+pub(crate) fn heartbeat_command(
+    id: &str,
+    note: Option<String>,
+    store: &StateStore,
+) -> Result<Value> {
     store.with_lock(true, || {
         let mut record = store.load_one(id)?;
         let previous = record.held_scopes.clone();
@@ -1098,7 +1212,7 @@ pub fn heartbeat_command(id: &str, note: Option<String>, store: &StateStore) -> 
     })
 }
 
-pub fn wait_command(
+pub(crate) fn wait_command(
     id: &str,
     integration: bool,
     timeout_minutes: f64,
@@ -1115,14 +1229,11 @@ pub fn wait_command(
             )));
         }
     }
-    let timeout_ms = timeout_minutes * 60_000.0;
-    if timeout_ms > (i64::MAX / 2) as f64 {
-        return Err(CoordinationError::new(
-            "--timeout-minutes exceeds the supported duration",
-        ));
-    }
-    let Some(deadline) = utc_now().checked_add_signed(Duration::milliseconds(timeout_ms as i64))
-    else {
+    let timeout_std = StdDuration::try_from_secs_f64(timeout_minutes * 60.0)
+        .map_err(|_| CoordinationError::new("--timeout-minutes exceeds the supported duration"))?;
+    let timeout_chrono = Duration::from_std(timeout_std)
+        .map_err(|_| CoordinationError::new("--timeout-minutes exceeds the supported duration"))?;
+    let Some(deadline) = utc_now().checked_add_signed(timeout_chrono) else {
         return Err(CoordinationError::new(
             "--timeout-minutes exceeds the supported duration",
         ));
@@ -1202,19 +1313,18 @@ pub fn wait_command(
             ));
         }
 
-        let remaining_lease =
-            (parse_time(&lease_expires_at)? - now).num_milliseconds() as f64 / 1000.0;
-        let remaining_deadline = (deadline - now).num_milliseconds() as f64 / 1000.0;
-        let sleep_secs = poll_seconds
-            .min(60.0)
-            .min(remaining_lease / 2.0)
-            .min(remaining_deadline)
-            .max(0.0);
-        thread::sleep(StdDuration::from_secs_f64(sleep_secs));
+        let poll_dur = StdDuration::try_from_secs_f64(poll_seconds.min(60.0))
+            .unwrap_or_else(|_| StdDuration::from_secs(60));
+        let remaining_lease = (parse_time(&lease_expires_at)? - now)
+            .to_std()
+            .unwrap_or(StdDuration::ZERO)
+            / 2;
+        let remaining_deadline = (deadline - now).to_std().unwrap_or(StdDuration::ZERO);
+        thread::sleep(poll_dur.min(remaining_lease).min(remaining_deadline));
     }
 }
 
-pub fn finish_command(
+pub(crate) fn finish_command(
     id: &str,
     result: FinishResult,
     summary: Option<String>,
@@ -1247,7 +1357,7 @@ pub fn finish_command(
     })
 }
 
-pub fn cleanup_command(store: &StateStore) -> Result<Value> {
+pub(crate) fn cleanup_command(store: &StateStore) -> Result<Value> {
     let report = store.with_lock(false, || store.cleanup_expired(utc_now()))?;
     Ok(json!(report))
 }
@@ -1294,7 +1404,7 @@ fn matches_history_filters(
     true
 }
 
-pub struct ListOptions {
+pub(crate) struct ListOptions {
     pub history_limit: Option<usize>,
     pub result_filter: Option<String>,
     pub agent_filter: Option<String>,
@@ -1304,7 +1414,70 @@ pub struct ListOptions {
     pub scan_all_corrupt: bool,
 }
 
-pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
+fn attach_history_to_list(
+    result: &mut Value,
+    store: &StateStore,
+    opts: &ListOptions,
+    limit: usize,
+    corrupt: Vec<CorruptEntry>,
+    linked_history: Vec<CorruptEntry>,
+) -> Result<()> {
+    let has_filters =
+        opts.result_filter.is_some() || opts.agent_filter.is_some() || opts.grep_filter.is_some();
+    let (mut history, history_total, corrupt_history) =
+        if has_filters || opts.scan_all_corrupt || limit == 0 {
+            store.load_history_limited(None, true)?
+        } else {
+            store.load_history_limited(Some(limit), false)?
+        };
+    let mut dedup_hist_corrupt: BTreeMap<String, CorruptEntry> = BTreeMap::new();
+    for item in corrupt_history.into_iter().chain(linked_history) {
+        dedup_hist_corrupt.insert(item.file.clone(), item);
+    }
+
+    history.sort_by(|a, b| {
+        let ta = parse_time(&a.finished_at).ok();
+        let tb = parse_time(&b.finished_at).ok();
+        (tb, &b.session_id).cmp(&(ta, &a.session_id))
+    });
+
+    if has_filters {
+        history.retain(|item| {
+            matches_history_filters(
+                item,
+                opts.result_filter.as_deref(),
+                opts.agent_filter.as_deref(),
+                opts.grep_filter.as_deref(),
+            )
+        });
+    }
+    let history_matched = history.len();
+    if limit > 0 && history.len() > limit {
+        history.truncate(limit);
+    }
+
+    let mut located_corrupt: Vec<CorruptEntry> = Vec::new();
+    for mut item in corrupt {
+        item.location = Some("active".to_string());
+        located_corrupt.push(item);
+    }
+    for (_, mut item) in dedup_hist_corrupt {
+        item.location = Some("history".to_string());
+        located_corrupt.push(item);
+    }
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("history".to_string(), json!(history));
+        obj.insert("history_total".to_string(), json!(history_total));
+        obj.insert("corrupt".to_string(), json!(located_corrupt));
+        if has_filters {
+            obj.insert("history_matched".to_string(), json!(history_matched));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
     let now = utc_now();
     let (raw_records, corrupt) = store.load_active(None)?;
     let mut records = Vec::new();
@@ -1320,7 +1493,6 @@ pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
                     )));
                 }
                 // Hide duplicate active entry when matching archive already landed on disk.
-                continue;
             }
             Ok(None) => records.push(record),
             Err(err) if err.code == "corrupt-history-record" => {
@@ -1366,59 +1538,7 @@ pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
     });
 
     if let Some(limit) = opts.history_limit {
-        let has_filters = opts.result_filter.is_some()
-            || opts.agent_filter.is_some()
-            || opts.grep_filter.is_some();
-        let (mut history, history_total, corrupt_history) =
-            if has_filters || opts.scan_all_corrupt || limit == 0 {
-                store.load_history_limited(None, true)?
-            } else {
-                store.load_history_limited(Some(limit), false)?
-            };
-        let mut dedup_hist_corrupt: BTreeMap<String, CorruptEntry> = BTreeMap::new();
-        for item in corrupt_history.into_iter().chain(linked_history) {
-            dedup_hist_corrupt.insert(item.file.clone(), item);
-        }
-
-        history.sort_by(|a, b| {
-            let ta = parse_time(&a.finished_at).ok();
-            let tb = parse_time(&b.finished_at).ok();
-            (tb, &b.session_id).cmp(&(ta, &a.session_id))
-        });
-
-        if has_filters {
-            history.retain(|item| {
-                matches_history_filters(
-                    item,
-                    opts.result_filter.as_deref(),
-                    opts.agent_filter.as_deref(),
-                    opts.grep_filter.as_deref(),
-                )
-            });
-        }
-        let history_matched = history.len();
-        if limit > 0 && history.len() > limit {
-            history.truncate(limit);
-        }
-
-        let mut located_corrupt: Vec<CorruptEntry> = Vec::new();
-        for mut item in corrupt {
-            item.location = Some("active".to_string());
-            located_corrupt.push(item);
-        }
-        for (_, mut item) in dedup_hist_corrupt {
-            item.location = Some("history".to_string());
-            located_corrupt.push(item);
-        }
-
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("history".to_string(), json!(history));
-            obj.insert("history_total".to_string(), json!(history_total));
-            obj.insert("corrupt".to_string(), json!(located_corrupt));
-            if has_filters {
-                obj.insert("history_matched".to_string(), json!(history_matched));
-            }
-        }
+        attach_history_to_list(&mut result, store, opts, limit, corrupt, linked_history)?;
     }
 
     if let Some(ref repo) = opts.repo
@@ -1434,7 +1554,7 @@ pub fn list_command(store: &StateStore, opts: &ListOptions) -> Result<Value> {
     Ok(result)
 }
 
-pub fn inspect_repo_worktrees(
+pub(crate) fn inspect_repo_worktrees(
     repo: &Path,
     store: &StateStore,
     active_sessions: &[Value],
@@ -1449,8 +1569,7 @@ pub fn inspect_repo_worktrees(
     };
     let name = repo_root
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string());
+        .map_or_else(|| "repo".to_string(), |n| n.to_string_lossy().into_owned());
     let project = Project {
         name,
         repo_root,

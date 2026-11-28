@@ -3,12 +3,12 @@ use crate::model::id::{validate_agent_name, validate_agent_session_id};
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct AgentProfileConfig {
+pub(crate) struct AgentProfileConfig {
     #[serde(default)]
     pub env_markers: Vec<String>,
     #[serde(default)]
@@ -18,7 +18,7 @@ pub struct AgentProfileConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct TerminalConfig {
+pub(crate) struct TerminalConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
     #[serde(default)]
@@ -85,28 +85,28 @@ fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-pub fn resolve_agent_identity(
+pub(crate) fn resolve_agent_identity(
     explicit_agent: Option<&str>,
     explicit_session_id: Option<&str>,
     custom_agents: &BTreeMap<String, AgentProfileConfig>,
 ) -> Result<(String, Option<String>)> {
-    let agent = if let Some(a) = explicit_agent.filter(|s| !s.is_empty()) {
-        a.to_string()
-    } else if let Some(a) = non_empty_env("AGENT_NAME") {
-        a
-    } else if let Some((name, _)) = custom_agents
-        .iter()
-        .find(|(_, cfg)| cfg.env_markers.iter().any(|m| non_empty_env(m).is_some()))
-    {
-        name.clone()
-    } else if let Some(builtin) = BUILTIN_AGENTS
-        .iter()
-        .find(|b| b.markers.iter().any(|m| non_empty_env(m).is_some()))
-    {
-        builtin.name.to_string()
-    } else {
-        "unknown".to_string()
-    };
+    let agent = explicit_agent
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| non_empty_env("AGENT_NAME"))
+        .or_else(|| {
+            custom_agents
+                .iter()
+                .find(|(_, cfg)| cfg.env_markers.iter().any(|m| non_empty_env(m).is_some()))
+                .map(|(name, _)| name.clone())
+        })
+        .or_else(|| {
+            BUILTIN_AGENTS
+                .iter()
+                .find(|b| b.markers.iter().any(|m| non_empty_env(m).is_some()))
+                .map(|b| b.name.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
 
     validate_agent_name(&agent)?;
 
@@ -137,7 +137,7 @@ pub fn resolve_agent_identity(
     Ok((agent, native_id))
 }
 
-pub fn resume_argv(
+pub(crate) fn resume_argv(
     agent: &str,
     agent_session_id: Option<&str>,
     custom_agents: &BTreeMap<String, AgentProfileConfig>,
@@ -175,7 +175,7 @@ pub fn resume_argv(
     Ok(out)
 }
 
-pub fn quote_posix(arg: &str) -> String {
+pub(crate) fn quote_posix(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
@@ -193,7 +193,7 @@ pub fn quote_posix(arg: &str) -> String {
     }
 }
 
-pub fn quote_powershell(arg: &str) -> String {
+pub(crate) fn quote_powershell(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
@@ -207,6 +207,8 @@ pub fn quote_powershell(arg: &str) -> String {
     }
 }
 
+/// Formats a shell command that enters `worktree` and invokes `argv` for POSIX or PowerShell.
+#[must_use]
 pub fn format_resume_command_for(worktree: &str, argv: &[String], windows: bool) -> String {
     if windows {
         let joined = argv
@@ -229,11 +231,11 @@ pub fn format_resume_command_for(worktree: &str, argv: &[String], windows: bool)
     }
 }
 
-pub fn format_resume_command(worktree: &str, argv: &[String]) -> String {
+pub(crate) fn format_resume_command(worktree: &str, argv: &[String]) -> String {
     format_resume_command_for(worktree, argv, cfg!(windows))
 }
 
-pub fn format_inspect_command(worktree: &Path) -> String {
+pub(crate) fn format_inspect_command(worktree: &Path) -> String {
     let wt = worktree.to_string_lossy();
     if cfg!(windows) {
         format!("Set-Location -LiteralPath {}", quote_powershell(&wt))
@@ -242,7 +244,11 @@ pub fn format_inspect_command(worktree: &Path) -> String {
     }
 }
 
-pub fn format_cleanup_command(target_repo: &Path, worktree: &Path, branch: Option<&str>) -> String {
+pub(crate) fn format_cleanup_command(
+    target_repo: &Path,
+    worktree: &Path,
+    branch: Option<&str>,
+) -> String {
     let repo_str = target_repo.to_string_lossy();
     let wt_str = worktree.to_string_lossy();
     if cfg!(windows) {
@@ -278,7 +284,7 @@ pub fn format_cleanup_command(target_repo: &Path, worktree: &Path, branch: Optio
     }
 }
 
-pub fn which_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn which_binary(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let exts: Vec<String> = std::env::var("PATHEXT")
@@ -304,7 +310,7 @@ pub fn which_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn find_rex_binary() -> Option<PathBuf> {
+pub(crate) fn find_rex_binary() -> Option<PathBuf> {
     if let Some(explicit) = non_empty_env("COORD_REX_BIN").or_else(|| non_empty_env("WEI_REX_BIN"))
     {
         return Some(PathBuf::from(explicit));
@@ -319,7 +325,7 @@ pub fn find_rex_binary() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedTerminalProvider {
+pub(crate) enum ResolvedTerminalProvider {
     Rex(PathBuf),
     Tmux(PathBuf),
     Custom {
@@ -329,7 +335,7 @@ pub enum ResolvedTerminalProvider {
 }
 
 impl ResolvedTerminalProvider {
-    pub fn display_name(&self) -> &'static str {
+    pub(crate) const fn display_name(&self) -> &'static str {
         match self {
             Self::Rex(_) => "Rex",
             Self::Tmux(_) => "tmux",
@@ -338,7 +344,9 @@ impl ResolvedTerminalProvider {
     }
 }
 
-pub fn detect_terminal_provider(config: &TerminalConfig) -> Option<ResolvedTerminalProvider> {
+pub(crate) fn detect_terminal_provider(
+    config: &TerminalConfig,
+) -> Option<ResolvedTerminalProvider> {
     match config.provider.as_str() {
         "none" => None,
         "rex" => {
@@ -382,53 +390,33 @@ pub fn detect_terminal_provider(config: &TerminalConfig) -> Option<ResolvedTermi
     }
 }
 
-pub fn open_in_terminal(
-    config: &TerminalConfig,
+fn build_terminal_command(
+    provider: ResolvedTerminalProvider,
     worktree: &str,
     label: &str,
     argv: Option<&[String]>,
-) -> std::result::Result<(String, &'static str), String> {
-    let target = Path::new(worktree);
-    if !target.is_dir() {
-        return Err(format!("worktree directory does not exist: {worktree}"));
-    }
-    let Some(provider) = detect_terminal_provider(config) else {
-        return Err(
-            "no active terminal integration detected (Rex, tmux, or [terminal] config); press c to copy command"
-                .to_string(),
-        );
-    };
-    let provider_name = provider.display_name();
-    let (program, args): (PathBuf, Vec<String>) = match provider {
+) -> std::result::Result<(PathBuf, Vec<String>), String> {
+    match provider {
         ResolvedTerminalProvider::Rex(bin) => {
+            let mut cmd_args = vec![
+                "run".to_string(),
+                "-c".to_string(),
+                worktree.to_string(),
+                "--label".to_string(),
+                label.to_string(),
+            ];
             if let Some(cmd_argv) = argv {
-                let mut a = vec![
-                    "run".to_string(),
-                    "-c".to_string(),
-                    worktree.to_string(),
-                    "--label".to_string(),
-                    label.to_string(),
+                cmd_args.extend([
                     "--interactive".to_string(),
                     "--keep-open".to_string(),
                     "--".to_string(),
-                ];
-                a.extend(cmd_argv.iter().cloned());
-                (bin, a)
-            } else {
-                (
-                    bin,
-                    vec![
-                        "run".to_string(),
-                        "-c".to_string(),
-                        worktree.to_string(),
-                        "--label".to_string(),
-                        label.to_string(),
-                    ],
-                )
+                ]);
+                cmd_args.extend(cmd_argv.iter().cloned());
             }
+            Ok((bin, cmd_args))
         }
         ResolvedTerminalProvider::Tmux(bin) => {
-            let mut a = vec![
+            let mut cmd_args = vec![
                 "new-window".to_string(),
                 "-c".to_string(),
                 worktree.to_string(),
@@ -436,10 +424,10 @@ pub fn open_in_terminal(
                 label.to_string(),
             ];
             if let Some(cmd_argv) = argv {
-                a.push("--".to_string());
-                a.extend(cmd_argv.iter().cloned());
+                cmd_args.push("--".to_string());
+                cmd_args.extend(cmd_argv.iter().cloned());
             }
-            (bin, a)
+            Ok((bin, cmd_args))
         }
         ResolvedTerminalProvider::Custom {
             open_shell_argv,
@@ -460,22 +448,45 @@ pub fn open_in_terminal(
                         expanded.extend(cmd_argv.iter().cloned());
                     }
                 } else {
-                    expanded.push(
-                        token
-                            .replace("{worktree}", worktree)
-                            .replace("{label}", label),
-                    );
+                    #[expect(
+                        clippy::literal_string_with_formatting_args,
+                        reason = "user-configured [terminal] template placeholders"
+                    )]
+                    let replaced = token
+                        .replace("{worktree}", worktree)
+                        .replace("{label}", label);
+                    expanded.push(replaced);
                 }
             }
             let Some((first, rest)) = expanded.split_first() else {
                 return Err("custom [terminal] command produced empty argv".to_string());
             };
-            (PathBuf::from(first), rest.to_vec())
+            Ok((PathBuf::from(first), rest.to_vec()))
         }
-    };
+    }
+}
 
-    let output = Command::new(&program)
-        .args(&args)
+pub(crate) fn open_in_terminal(
+    config: &TerminalConfig,
+    worktree: &str,
+    label: &str,
+    argv: Option<&[String]>,
+) -> std::result::Result<(String, &'static str), String> {
+    let target = Path::new(worktree);
+    if !target.is_dir() {
+        return Err(format!("worktree directory does not exist: {worktree}"));
+    }
+    let Some(provider) = detect_terminal_provider(config) else {
+        return Err(
+            "no active terminal integration detected (Rex, tmux, or [terminal] config); press c to copy command"
+                .to_string(),
+        );
+    };
+    let provider_name = provider.display_name();
+    let (executable, launch_args) = build_terminal_command(provider, worktree, label, argv)?;
+
+    let output = Command::new(&executable)
+        .args(&launch_args)
         .env_remove(crate::osc7577::OSC7577_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -517,7 +528,7 @@ fn try_run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-pub fn copy_text_local(text: &str) -> bool {
+pub(crate) fn copy_text_local(text: &str) -> bool {
     if cfg!(target_os = "macos") {
         try_run_clipboard_cmd("pbcopy", &[], text)
     } else if cfg!(windows) {
@@ -554,31 +565,11 @@ pub fn copy_text_local(text: &str) -> bool {
     }
 }
 
-pub fn format_osc52_sequence(text: &str) -> String {
+pub(crate) fn format_osc52_sequence(text: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     if non_empty_env("TMUX").is_some() {
         format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
     } else {
         format!("\x1b]52;c;{encoded}\x07")
     }
-}
-
-pub fn copy_text(text: &str) -> std::result::Result<(), String> {
-    if copy_text_local(text) {
-        return Ok(());
-    }
-
-    // OSC 52 fallback for remote SSH / headless terminals.
-    if std::io::stdout().is_terminal() {
-        let sequence = format_osc52_sequence(text);
-        let mut stdout = std::io::stdout().lock();
-        if stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err(
-        "clipboard unavailable: install pbcopy/wl-copy/xclip/xsel or run in an OSC 52 terminal"
-            .to_string(),
-    )
 }

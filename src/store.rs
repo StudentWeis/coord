@@ -11,35 +11,42 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::Builder;
 
+/// Diagnostic record for an unreadable or invalid ledger JSON file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorruptEntry {
+    /// Ledger subdirectory (`active` or `history`), when populated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// File path relative to the ledger subdirectory.
     pub file: String,
+    /// Parse or validation error message.
     pub error: String,
+    /// Project display name in aggregated multi-project responses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Repository root path in aggregated multi-project responses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_root: Option<String>,
+    /// Ledger root directory path in aggregated multi-project responses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ArchivedItem {
+pub(crate) struct ArchivedItem {
     pub session_id: String,
     pub archived_to: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CleanupReport {
+pub(crate) struct CleanupReport {
     pub archived: Vec<ArchivedItem>,
     pub corrupt: Vec<CorruptEntry>,
     pub state_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct QuarantinedItem {
+pub(crate) struct QuarantinedItem {
     pub location: String,
     pub file: String,
     pub error: String,
@@ -47,7 +54,7 @@ pub struct QuarantinedItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct QuarantineReport {
+pub(crate) struct QuarantineReport {
     pub quarantined: Vec<QuarantinedItem>,
     pub corrupt: Vec<CorruptEntry>,
     pub state_dir: String,
@@ -64,15 +71,14 @@ fn path_exists_checked(path: &Path) -> Result<bool> {
     }
 }
 
-pub fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| CoordinationError::new(format!("path has no parent: {}", path.display())))?;
     fs::create_dir_all(parent)?;
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "coord".to_string());
+        .map_or_else(|| "coord".to_string(), |n| n.to_string_lossy().into_owned());
     let mut temp = Builder::new()
         .prefix(&format!(".{name}."))
         .suffix(".tmp")
@@ -85,7 +91,7 @@ pub fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     // Convert via serde_json::Value so all object keys serialize in sorted BTreeMap order.
     let canonical = serde_json::to_value(value)
         .map_err(|e| CoordinationError::new(format!("cannot serialize JSON: {e}")))?;
@@ -95,17 +101,18 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write_text(path, &content)
 }
 
+/// Filesystem store rooted at a repository's `.agent-coordination` directory.
 #[derive(Debug, Clone)]
 pub struct StateStore {
-    pub root: PathBuf,
-    pub active: PathBuf,
-    pub history: PathBuf,
-    pub corrupt: PathBuf,
-    pub lock_file: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) active: PathBuf,
+    pub(crate) history: PathBuf,
+    pub(crate) corrupt: PathBuf,
+    pub(crate) lock_file: PathBuf,
 }
 
 impl StateStore {
-    pub fn new(root: PathBuf, create: bool) -> Result<Self> {
+    pub(crate) fn new(root: PathBuf, create: bool) -> Result<Self> {
         let store = Self {
             active: root.join("active"),
             history: root.join("history"),
@@ -119,7 +126,7 @@ impl StateStore {
         Ok(store)
     }
 
-    pub fn ensure_initialized(&self) -> Result<()> {
+    pub(crate) fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(&self.active)?;
         fs::create_dir_all(&self.history)?;
         let gitignore = self.root.join(".gitignore");
@@ -129,7 +136,7 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn with_lock<T, F>(&self, cleanup: bool, action: F) -> Result<T>
+    pub(crate) fn with_lock<T, F>(&self, cleanup: bool, action: F) -> Result<T>
     where
         F: FnOnce() -> Result<T>,
     {
@@ -163,16 +170,16 @@ impl StateStore {
         outcome
     }
 
-    pub fn active_path(&self, session_id: &str) -> Result<PathBuf> {
+    pub(crate) fn active_path(&self, session_id: &str) -> Result<PathBuf> {
         validate_session_id(session_id)?;
         Ok(self.active.join(format!("{session_id}.json")))
     }
 
-    pub fn has_active(&self, session_id: &str) -> Result<bool> {
+    pub(crate) fn has_active(&self, session_id: &str) -> Result<bool> {
         path_exists_checked(&self.active_path(session_id)?)
     }
 
-    pub fn load_active(
+    pub(crate) fn load_active(
         &self,
         exclude_id: Option<&str>,
     ) -> Result<(Vec<ActiveRecord>, Vec<CorruptEntry>)> {
@@ -207,8 +214,7 @@ impl StateStore {
             }
             let file_name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             let raw = match fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -239,7 +245,7 @@ impl StateStore {
         Ok((records, corrupt))
     }
 
-    pub fn load_one(&self, session_id: &str) -> Result<ActiveRecord> {
+    pub(crate) fn load_one(&self, session_id: &str) -> Result<ActiveRecord> {
         let validated = validate_session_id(session_id)?;
         let path = self.active.join(format!("{validated}.json"));
         let raw = match fs::read_to_string(&path) {
@@ -258,19 +264,19 @@ impl StateStore {
         ActiveRecord::parse_and_validate(&raw, validated)
     }
 
-    pub fn save_active(&self, record: &ActiveRecord) -> Result<PathBuf> {
+    pub(crate) fn save_active(&self, record: &ActiveRecord) -> Result<PathBuf> {
         self.ensure_initialized()?;
         let path = self.active_path(&record.session_id)?;
         atomic_write_json(&path, record)?;
         Ok(path)
     }
 
-    pub fn load_history(&self) -> Result<(Vec<HistoryRecord>, Vec<CorruptEntry>)> {
+    pub(crate) fn load_history(&self) -> Result<(Vec<HistoryRecord>, Vec<CorruptEntry>)> {
         let (records, _, corrupt) = self.load_history_limited(None, true)?;
         Ok((records, corrupt))
     }
 
-    pub fn load_history_limited(
+    pub(crate) fn load_history_limited(
         &self,
         recent_limit: Option<usize>,
         scan_all_corrupt: bool,
@@ -338,8 +344,7 @@ impl StateStore {
                 };
                 let file_name = path
                     .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|n| n.to_string_lossy().into_owned());
                 let rel_file = format!("{day_name}/{file_name}");
                 let raw = match fs::read_to_string(&path) {
                     Ok(text) => text,
@@ -380,7 +385,7 @@ impl StateStore {
         Ok((records, history_total, corrupt))
     }
 
-    pub fn has_any_history_file(&self, session_id: &str) -> Result<bool> {
+    pub(crate) fn has_any_history_file(&self, session_id: &str) -> Result<bool> {
         let session_id = validate_session_id(session_id)?;
         let read_dir = match fs::read_dir(&self.history) {
             Ok(rd) => rd,
@@ -403,7 +408,10 @@ impl StateStore {
         Ok(false)
     }
 
-    pub fn find_history(&self, session_id: &str) -> Result<Option<(PathBuf, HistoryRecord)>> {
+    pub(crate) fn find_history(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(PathBuf, HistoryRecord)>> {
         let session_id = validate_session_id(session_id)?;
         let read_dir = match fs::read_dir(&self.history) {
             Ok(rd) => rd,
@@ -427,19 +435,17 @@ impl StateStore {
             }
         }
         matches.sort();
-        if matches.is_empty() {
-            return Ok(None);
-        }
         if matches.len() > 1 {
             return Err(CoordinationError::new(format!(
                 "multiple history records exist: {session_id}"
             )));
         }
-        let destination = matches.into_iter().next().unwrap();
+        let Some(destination) = matches.into_iter().next() else {
+            return Ok(None);
+        };
         let rel_file = destination
             .strip_prefix(&self.history)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| target_name);
+            .map_or_else(|_| target_name, |p| p.to_string_lossy().replace('\\', "/"));
         let raw = fs::read_to_string(&destination).map_err(|err| {
             let msg = err.to_string();
             CoordinationError::with_code(
@@ -466,7 +472,7 @@ impl StateStore {
         }
     }
 
-    pub fn archive(
+    pub(crate) fn archive(
         &self,
         candidate: HistoryRecord,
         now: DateTime<Utc>,
@@ -499,7 +505,7 @@ impl StateStore {
         Ok((destination, candidate))
     }
 
-    pub fn cleanup_expired(&self, now: DateTime<Utc>) -> Result<CleanupReport> {
+    pub(crate) fn cleanup_expired(&self, now: DateTime<Utc>) -> Result<CleanupReport> {
         let mut archived = Vec::new();
         let (records, mut corrupt) = self.load_active(None)?;
         for record in records {
@@ -561,22 +567,20 @@ impl StateStore {
         let meta_for = |p: &Path| -> PathBuf {
             let fname = p
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             p.with_file_name(format!("{fname}.meta.json"))
         };
         if !base.exists() && !meta_for(&base).exists() {
             return Ok(base);
         }
         let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let stem = base
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "corrupt".to_string());
+        let stem = base.file_stem().map_or_else(
+            || "corrupt".to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
         let ext = base
             .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
+            .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
         for counter in 0..1000 {
             let suffix = if counter == 0 {
                 format!(".{stamp}")
@@ -593,7 +597,7 @@ impl StateStore {
         )))
     }
 
-    pub fn quarantine_corrupt(
+    pub(crate) fn quarantine_corrupt(
         &self,
         location: Option<&str>,
         file: Option<&str>,
@@ -619,7 +623,7 @@ impl StateStore {
                 .chain(history_corrupt.into_iter().map(|c| ("history", c)))
                 .collect();
 
-            let mut candidates: Vec<(&str, CorruptEntry)> = all_corrupt
+            let candidates: Vec<(&str, CorruptEntry)> = all_corrupt
                 .iter()
                 .filter(|(loc, _)| location.is_none_or(|l| *loc == l))
                 .filter(|(_, item)| file.is_none_or(|f| item.file == f))
@@ -636,7 +640,7 @@ impl StateStore {
 
             let mut quarantined = Vec::new();
             let mut moved_keys: BTreeSet<(String, String)> = BTreeSet::new();
-            for (loc, item) in candidates.drain(..) {
+            for (loc, item) in candidates {
                 let src = if loc == "active" {
                     self.active.join(&item.file)
                 } else {
@@ -649,8 +653,7 @@ impl StateStore {
                 fs::rename(&src, &dest)?;
                 let dest_fname = dest
                     .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 let meta_path = dest.with_file_name(format!("{dest_fname}.meta.json"));
                 atomic_write_json(
                     &meta_path,

@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScopeOverlap {
+pub(crate) struct ScopeOverlap {
     pub ours: String,
     pub theirs: String,
 }
 
-pub fn normalize_scope(raw_scope: &str) -> Result<String> {
+pub(crate) fn normalize_scope(raw_scope: &str) -> Result<String> {
     let normalized_input: String = raw_scope.trim().nfc().collect();
     let candidate = normalized_input.as_str();
     if candidate.is_empty() {
@@ -53,7 +53,7 @@ fn fold_scope(scope: &str) -> String {
     scope.nfc().collect::<String>().to_lowercase()
 }
 
-pub fn scope_contains(parent: &str, child: &str, ignore_case: bool) -> bool {
+pub(crate) fn scope_contains(parent: &str, child: &str, ignore_case: bool) -> bool {
     if parent == "." {
         return true;
     }
@@ -65,7 +65,10 @@ pub fn scope_contains(parent: &str, child: &str, ignore_case: bool) -> bool {
     parent == child || child.starts_with(&format!("{parent}/"))
 }
 
-pub fn normalize_scopes<S: AsRef<str>>(raw_scopes: &[S], ignore_case: bool) -> Result<Vec<String>> {
+pub(crate) fn normalize_scopes<S: AsRef<str>>(
+    raw_scopes: &[S],
+    ignore_case: bool,
+) -> Result<Vec<String>> {
     let mut unique = BTreeSet::new();
     for raw in raw_scopes {
         unique.insert(normalize_scope(raw.as_ref())?);
@@ -93,7 +96,11 @@ pub fn normalize_scopes<S: AsRef<str>>(raw_scopes: &[S], ignore_case: bool) -> R
     Ok(minimal)
 }
 
-pub fn scopes_overlap(left: &[String], right: &[String], ignore_case: bool) -> Vec<ScopeOverlap> {
+pub(crate) fn scopes_overlap(
+    left: &[String],
+    right: &[String],
+    ignore_case: bool,
+) -> Vec<ScopeOverlap> {
     let mut overlaps = Vec::new();
     for l in left {
         for r in right {
@@ -108,7 +115,7 @@ pub fn scopes_overlap(left: &[String], right: &[String], ignore_case: bool) -> V
     overlaps
 }
 
-pub fn apply_scope_updates(
+pub(crate) fn apply_scope_updates(
     current: &[String],
     replace: Option<&[String]>,
     add: Option<&[String]>,

@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-pub fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
@@ -15,7 +15,7 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~"
         && let Some(home) = home_dir()
     {
@@ -29,11 +29,11 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
-pub fn resolve_clean_or_lexical(path: &Path) -> PathBuf {
+pub(crate) fn resolve_clean_or_lexical(path: &Path) -> PathBuf {
     if let Ok(canon) = canonicalize_clean(path) {
         return canon;
     }
@@ -65,7 +65,7 @@ pub fn resolve_clean_or_lexical(path: &Path) -> PathBuf {
     lexical_clean(&abs)
 }
 
-pub fn lexical_clean(path: &Path) -> PathBuf {
+pub(crate) fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -79,7 +79,7 @@ pub fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-pub fn is_absolute_any_platform(raw: &str) -> bool {
+pub(crate) fn is_absolute_any_platform(raw: &str) -> bool {
     if Path::new(raw).is_absolute() || raw.starts_with('/') {
         return true;
     }
@@ -91,18 +91,18 @@ pub fn is_absolute_any_platform(raw: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-pub fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
     same_file::is_same_file(left, right).unwrap_or(false)
 }
 
-pub fn ignores_case(worktree: &Path) -> bool {
+pub(crate) fn ignores_case(worktree: &Path) -> bool {
     same_path(&worktree.join(".git"), &worktree.join(".GIT"))
 }
 
-pub fn short_path(path: &str) -> String {
+pub(crate) fn short_path(path: &str) -> String {
     let Some(home) = home_dir() else {
         return path.to_string();
     };

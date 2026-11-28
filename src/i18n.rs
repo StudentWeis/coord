@@ -1,30 +1,40 @@
 use crate::registry::ResidualWorktree;
 use crate::tui::app::{HistoryFilter, JobKind, PaneFocus};
 
+/// Current `coord` package version string embedded at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Active UI language rendered by the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lang {
+    /// English UI strings.
     #[default]
     En,
+    /// Simplified Chinese UI strings.
     Zh,
 }
 
 impl Lang {
-    pub fn as_str(self) -> &'static str {
+    /// Returns the short language code (`"en"` or `"zh"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::Zh => "zh",
         }
     }
 
-    pub fn toggle(self) -> Self {
+    /// Returns the opposite UI language.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
         match self {
             Self::En => Self::Zh,
             Self::Zh => Self::En,
         }
     }
 
+    /// Parses a language identifier or locale prefix into a [`Lang`].
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         let base = lower.split(['.', '@']).next().unwrap_or("");
@@ -42,16 +52,22 @@ impl Lang {
     }
 }
 
+/// Configured language preference before resolving `Auto` against the host locale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LangSetting {
+    /// Follow saved preferences or system locale.
     #[default]
     Auto,
+    /// Force English.
     En,
+    /// Force Simplified Chinese.
     Zh,
 }
 
 impl LangSetting {
-    pub fn as_str(self) -> &'static str {
+    /// Returns the canonical config string (`"auto"`, `"en"`, or `"zh"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::En => "en",
@@ -59,6 +75,8 @@ impl LangSetting {
         }
     }
 
+    /// Parses `"auto"` or a supported language identifier into a [`LangSetting`].
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("auto") {
@@ -71,25 +89,37 @@ impl LangSetting {
     }
 }
 
+/// Provenance of the effective dashboard language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LangSource {
+    /// Selected via `--lang`.
     CliFlag,
+    /// Selected via `COORD_LANG`.
     EnvVar,
+    /// Selected via `config.toml`.
     Config,
+    /// Loaded from local `preferences.json`.
     SavedPreference,
+    /// Detected from host locale environment variables.
     SystemLocale,
 }
 
 impl LangSource {
-    pub fn is_override(self) -> bool {
+    /// Returns `true` when the source pins the language and prevents saving toggles.
+    #[must_use]
+    pub const fn is_override(self) -> bool {
         matches!(self, Self::CliFlag | Self::EnvVar | Self::Config)
     }
 }
 
+/// Effective dashboard language along with its source and any parse warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLang {
+    /// Resolved UI language.
     pub lang: Lang,
+    /// Where the language selection came from.
     pub source: LangSource,
+    /// Optional warning emitted when an environment override was invalid.
     pub warning: Option<String>,
 }
 
@@ -107,6 +137,8 @@ fn locale_to_lang(raw: &str) -> Lang {
     }
 }
 
+/// Detects the dashboard language from explicit POSIX locale environment values.
+#[must_use]
 pub fn detect_system_lang_from(
     lc_all: Option<&str>,
     lc_messages: Option<&str>,
@@ -126,7 +158,7 @@ pub fn detect_system_lang_from(
     Lang::En
 }
 
-pub fn detect_system_lang() -> Lang {
+pub(crate) fn detect_system_lang() -> Lang {
     let lc_all = std::env::var("LC_ALL").ok();
     let lc_messages = std::env::var("LC_MESSAGES").ok();
     let lang = std::env::var("LANG").ok();
@@ -139,6 +171,8 @@ pub fn detect_system_lang() -> Lang {
     )
 }
 
+/// Resolves the dashboard language according to CLI, env, config, preference, and locale precedence.
+#[must_use]
 pub fn resolve_dashboard_lang_from(
     cli_lang: Option<LangSetting>,
     env_lang: Option<&str>,
@@ -159,8 +193,7 @@ pub fn resolve_dashboard_lang_from(
         };
     }
 
-    let mut warning = None;
-    if let Some(raw) = env_lang.map(str::trim).filter(|s| !s.is_empty()) {
+    let warning = if let Some(raw) = env_lang.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(setting) = LangSetting::parse(raw) {
             let lang = match setting {
                 LangSetting::Auto => system_lang,
@@ -173,10 +206,12 @@ pub fn resolve_dashboard_lang_from(
                 warning: None,
             };
         }
-        warning = Some(format!(
+        Some(format!(
             "ignoring invalid COORD_LANG '{raw}' (expected auto, en, or zh)"
-        ));
-    }
+        ))
+    } else {
+        None
+    };
 
     match config_lang {
         Some(LangSetting::En) => {
@@ -211,7 +246,7 @@ pub fn resolve_dashboard_lang_from(
     }
 }
 
-pub fn resolve_dashboard_lang(
+pub(crate) fn resolve_dashboard_lang(
     cli_lang: Option<LangSetting>,
     config_lang: Option<LangSetting>,
     pref_lang: Option<Lang>,
@@ -228,7 +263,7 @@ pub fn resolve_dashboard_lang(
 
 // --- TUI Localization Helpers ---
 
-pub fn busy_text(kind: JobKind, lang: Lang) -> &'static str {
+pub(crate) const fn busy_text(kind: JobKind, lang: Lang) -> &'static str {
     match (lang, kind) {
         (Lang::En, JobKind::Refresh) => "Refreshing",
         (Lang::En, JobKind::Copy) => "Copying",
@@ -245,36 +280,28 @@ pub fn busy_text(kind: JobKind, lang: Lang) -> &'static str {
     }
 }
 
-pub fn all_projects_label(lang: Lang) -> &'static str {
+pub(crate) const fn all_projects_label(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "All",
         Lang::Zh => "全部",
     }
 }
 
-pub fn min_size_title(lang: Lang) -> &'static str {
+pub(crate) const fn min_size_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "COORD: min 40x12 cols/rows",
         Lang::Zh => "COORD：最小需要 40x12 行列",
     }
 }
 
-pub fn min_size_hint(lang: Lang) -> &'static str {
+pub(crate) const fn min_size_hint(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Resize window; q to quit",
         Lang::Zh => "请调大窗口；按 q 退出",
     }
 }
 
-pub fn header_brand(show_version: bool) -> String {
-    if show_version {
-        format!(" COORD v{VERSION} ·")
-    } else {
-        " COORD ·".to_string()
-    }
-}
-
-pub fn header_active_tab(count: usize, selected: bool, lang: Lang) -> String {
+pub(crate) fn header_active_tab(count: usize, selected: bool, lang: Lang) -> String {
     match (lang, selected) {
         (Lang::En, true) => format!("[Active {count}]"),
         (Lang::En, false) => format!("Active {count}"),
@@ -283,7 +310,7 @@ pub fn header_active_tab(count: usize, selected: bool, lang: Lang) -> String {
     }
 }
 
-pub fn header_history_badge(loaded: usize, total: Option<usize>, lang: Lang) -> String {
+pub(crate) fn header_history_badge(loaded: usize, total: Option<usize>, lang: Lang) -> String {
     let label = match lang {
         Lang::En => "History",
         Lang::Zh => "历史",
@@ -295,7 +322,10 @@ pub fn header_history_badge(loaded: usize, total: Option<usize>, lang: Lang) -> 
     }
 }
 
-pub fn header_history_filter_tag(filter: HistoryFilter, lang: Lang) -> Option<&'static str> {
+pub(crate) const fn header_history_filter_tag(
+    filter: HistoryFilter,
+    lang: Lang,
+) -> Option<&'static str> {
     match (lang, filter) {
         (_, HistoryFilter::All) => None,
         (Lang::En, HistoryFilter::Completed) => Some("completed"),
@@ -305,14 +335,14 @@ pub fn header_history_filter_tag(filter: HistoryFilter, lang: Lang) -> Option<&'
     }
 }
 
-pub fn header_worktrees_label(count: usize, lang: Lang) -> String {
+pub(crate) fn header_worktrees_label(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Worktrees {count}"),
         Lang::Zh => format!("工作树 {count}"),
     }
 }
 
-pub fn header_updated(updated: &str, lang: Lang) -> String {
+pub(crate) fn header_updated(updated: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Updated {updated}"),
         Lang::Zh => {
@@ -326,89 +356,72 @@ pub fn header_updated(updated: &str, lang: Lang) -> String {
     }
 }
 
-pub fn header_help(lang: Lang) -> &'static str {
+pub(crate) const fn header_help(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "? Help",
         Lang::Zh => "? 帮助",
     }
 }
 
-pub fn header_quit(lang: Lang) -> &'static str {
+pub(crate) const fn header_quit(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "q Quit",
         Lang::Zh => "q 退出",
     }
 }
 
-pub fn pane_projects_title(lang: Lang) -> &'static str {
+pub(crate) const fn pane_projects_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Projects",
         Lang::Zh => "项目",
     }
 }
 
-pub fn pane_projects_hint(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "[/] step · p search",
-        Lang::Zh => "[/] 切换 · p 搜索",
-    }
-}
-
-pub fn narrow_projects_prefix(lang: Lang) -> &'static str {
+pub(crate) const fn narrow_projects_prefix(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Projects: ",
         Lang::Zh => "项目：",
     }
 }
 
-pub fn narrow_projects_switch(lang: Lang) -> &'static str {
+pub(crate) const fn narrow_projects_switch(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "p Switch",
         Lang::Zh => "p 切换",
     }
 }
 
-pub fn pane_sessions_title(global_mode: bool, project_name: Option<&str>, lang: Lang) -> String {
+pub(crate) fn pane_sessions_title(
+    global_mode: bool,
+    project_name: Option<&str>,
+    lang: Lang,
+) -> String {
     let base = match lang {
         Lang::En => "Sessions",
         Lang::Zh => "会话",
     };
     if global_mode {
-        match project_name {
-            Some(name) => format!("{base} · {name}"),
-            None => format!("{base} · {}", all_projects_label(lang)),
-        }
+        project_name.map_or_else(
+            || format!("{base} · {}", all_projects_label(lang)),
+            |name| format!("{base} · {name}"),
+        )
     } else {
         base.to_string()
     }
 }
 
-pub fn pane_sessions_hint(history_view: bool, lang: Lang) -> &'static str {
-    match (lang, history_view) {
-        (Lang::En, true) => "↑↓ select · / search · f filter",
-        (Lang::En, false) => "↑↓ select · Tab detail",
-        (Lang::Zh, true) => "↑↓ 选择 · / 搜索 · f 筛选",
-        (Lang::Zh, false) => "↑↓ 选择 · Tab 详情",
-    }
-}
-
-pub fn pane_details_title(lang: Lang) -> &'static str {
+pub(crate) const fn pane_details_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Details",
         Lang::Zh => "详情",
     }
 }
 
-pub fn pane_details_hint(terminal_available: bool, lang: Lang) -> &'static str {
-    match (lang, terminal_available) {
-        (Lang::En, true) => "↑↓ scroll · o/g open · c copy · Tab pane",
-        (Lang::En, false) => "↑↓ scroll · c copy resume cmd · Tab pane",
-        (Lang::Zh, true) => "↑↓ 滚动 · o/g 打开 · c 复制 · Tab 窗格",
-        (Lang::Zh, false) => "↑↓ 滚动 · c 复制恢复命令 · Tab 窗格",
-    }
-}
-
-pub fn footer_hints(
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "footer hint table dispatches on four independent dashboard UI state flags"
+)]
+pub(crate) const fn footer_hints(
     focus: PaneFocus,
     global_mode: bool,
     sidebar_visible: bool,
@@ -470,7 +483,7 @@ pub fn footer_hints(
     }
 }
 
-pub fn filter_bar_hint(editing: bool, shown: usize, total: usize, lang: Lang) -> String {
+pub(crate) fn filter_bar_hint(editing: bool, shown: usize, total: usize, lang: Lang) -> String {
     match (lang, editing) {
         (Lang::En, true) => format!("{shown}/{total} · Enter confirm · Esc clear"),
         (Lang::En, false) => format!("{shown}/{total} · / edit · Esc clear"),
@@ -479,7 +492,7 @@ pub fn filter_bar_hint(editing: bool, shown: usize, total: usize, lang: Lang) ->
     }
 }
 
-pub fn msg_sidebar_toggled(collapsed: bool, lang: Lang) -> &'static str {
+pub(crate) const fn msg_sidebar_toggled(collapsed: bool, lang: Lang) -> &'static str {
     match (lang, collapsed) {
         (Lang::En, true) => "Projects sidebar hidden (press b to show)",
         (Lang::En, false) => "Projects sidebar shown",
@@ -488,7 +501,7 @@ pub fn msg_sidebar_toggled(collapsed: bool, lang: Lang) -> &'static str {
     }
 }
 
-pub fn status_badge_text(status: &str, expired: bool, lang: Lang) -> String {
+pub(crate) fn status_badge_text(status: &str, expired: bool, lang: Lang) -> String {
     if expired {
         return match lang {
             Lang::En => "expired".to_string(),
@@ -496,24 +509,23 @@ pub fn status_badge_text(status: &str, expired: bool, lang: Lang) -> String {
         };
     }
     match (lang, status) {
-        (Lang::En, s) => s.to_string(),
         (Lang::Zh, "working") => "进行中".to_string(),
         (Lang::Zh, "blocked") => "阻塞".to_string(),
         (Lang::Zh, "completed") => "已完成".to_string(),
         (Lang::Zh, "abandoned") => "已放弃".to_string(),
         (Lang::Zh, "superseded") => "已替代".to_string(),
-        (Lang::Zh, s) => s.to_string(),
+        (Lang::En | Lang::Zh, s) => s.to_string(),
     }
 }
 
-pub fn unknown_agent(lang: Lang) -> &'static str {
+pub(crate) const fn unknown_agent(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "unknown",
         Lang::Zh => "未知",
     }
 }
 
-pub fn workspace_state_label(state: &str, lang: Lang) -> String {
+pub(crate) fn workspace_state_label(state: &str, lang: Lang) -> String {
     match (lang, state) {
         (Lang::Zh, "creating") => "创建中".to_string(),
         (Lang::Zh, "ready" | "active") => "就绪".to_string(),
@@ -525,7 +537,7 @@ pub fn workspace_state_label(state: &str, lang: Lang) -> String {
     }
 }
 
-pub fn worktree_status_label(wt: &ResidualWorktree, lang: Lang) -> String {
+pub(crate) fn worktree_status_label(wt: &ResidualWorktree, lang: Lang) -> String {
     match lang {
         Lang::En => wt.status_label.clone(),
         Lang::Zh => match wt.status.as_str() {
@@ -544,7 +556,7 @@ pub fn worktree_status_label(wt: &ResidualWorktree, lang: Lang) -> String {
     }
 }
 
-pub fn empty_sessions_text(
+pub(crate) const fn empty_sessions_text(
     loaded: bool,
     has_error: bool,
     filtered: bool,
@@ -576,7 +588,7 @@ pub fn empty_sessions_text(
     }
 }
 
-pub fn empty_details_text(loaded: bool, has_error: bool, lang: Lang) -> &'static str {
+pub(crate) const fn empty_details_text(loaded: bool, has_error: bool, lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
             if !loaded && has_error {
@@ -599,194 +611,192 @@ pub fn empty_details_text(loaded: bool, has_error: bool, lang: Lang) -> &'static
     }
 }
 
-pub fn scope_entire_repo(lang: Lang) -> &'static str {
+pub(crate) const fn scope_entire_repo(lang: Lang) -> &'static str {
     match lang {
         Lang::En => " (entire repository)",
         Lang::Zh => "（整个仓库）",
     }
 }
 
-pub fn scope_marker(lang: Lang) -> &'static str {
+pub(crate) const fn scope_marker(lang: Lang) -> &'static str {
     match lang {
         Lang::En => " [scope]",
         Lang::Zh => " [范围]",
     }
 }
 
-pub fn scope_waiting_tag(lang: Lang) -> &'static str {
+pub(crate) const fn scope_waiting_tag(lang: Lang) -> &'static str {
     match lang {
         Lang::En => " (waiting)",
         Lang::Zh => "（等待中）",
     }
 }
 
-pub fn scope_ungranted_tag(lang: Lang) -> &'static str {
+pub(crate) const fn scope_ungranted_tag(lang: Lang) -> &'static str {
     match lang {
         Lang::En => " (ungranted)",
         Lang::Zh => "（未授予）",
     }
 }
 
-pub fn detail_managed_badge(lang: Lang) -> &'static str {
+pub(crate) const fn detail_managed_badge(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "[managed]",
         Lang::Zh => "[托管工作树]",
     }
 }
 
-pub fn detail_heading_blocked_by(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_blocked_by(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Blocked By",
         Lang::Zh => "阻塞来源",
     }
 }
 
-pub fn detail_waiting_on(task_name: &str, short_id: &str, lang: Lang) -> String {
+pub(crate) fn detail_waiting_on(task_name: &str, short_id: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Waiting on {task_name} ({short_id})"),
         Lang::Zh => format!("等待 {task_name} ({short_id})"),
     }
 }
 
-pub fn detail_heading_note(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_note(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Latest Note",
         Lang::Zh => "最新备注",
     }
 }
 
-pub fn detail_heading_summary(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_summary(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Result Summary",
         Lang::Zh => "结果摘要",
     }
 }
 
-pub fn detail_heading_scopes(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_scopes(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Write Scopes",
         Lang::Zh => "写入范围",
     }
 }
 
-pub fn detail_none(lang: Lang) -> &'static str {
+pub(crate) const fn detail_none(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "(none)",
         Lang::Zh => "（无）",
     }
 }
 
-pub fn detail_heading_workspace(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_workspace(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Workspace & Timing",
         Lang::Zh => "工作区与时间",
     }
 }
 
-pub fn detail_heading_metadata(lang: Lang) -> &'static str {
+pub(crate) const fn detail_heading_metadata(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Session Metadata",
         Lang::Zh => "会话信息",
     }
 }
 
-pub fn detail_key_project(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Project:   ",
-        Lang::Zh => "项目：    ",
-    }
-}
-
-pub fn detail_key_worktree(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_worktree(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Worktree:  ",
         Lang::Zh => "工作树：  ",
     }
 }
 
-pub fn detail_key_branch(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_branch(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Branch:    ",
         Lang::Zh => "分支：    ",
     }
 }
 
-pub fn detail_key_managed(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_managed(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Managed:   ",
         Lang::Zh => "托管：    ",
     }
 }
 
-pub fn detail_key_merged(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_merged(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Merged:    ",
         Lang::Zh => "合并提交：",
     }
 }
 
-pub fn detail_key_leftover(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_leftover(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Leftover:  ",
         Lang::Zh => "残留：    ",
     }
 }
 
-pub fn detail_key_resumed(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_resumed(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Resumed:   ",
         Lang::Zh => "续接自：  ",
     }
 }
 
-pub fn detail_key_heartbeat(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_heartbeat(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Heartbeat: ",
         Lang::Zh => "心跳：    ",
     }
 }
 
-pub fn detail_key_lease(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_lease(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Lease:     ",
         Lang::Zh => "租约：    ",
     }
 }
 
-pub fn detail_key_session(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_session(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Session:   ",
         Lang::Zh => "会话 ID： ",
     }
 }
 
-pub fn detail_key_agent(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_agent(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Agent:     ",
         Lang::Zh => "Agent：   ",
     }
 }
 
-pub fn detail_key_started(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_started(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Started:   ",
         Lang::Zh => "开始时间：",
     }
 }
 
-pub fn detail_key_finished(lang: Lang) -> &'static str {
+pub(crate) const fn detail_key_finished(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Finished:  ",
         Lang::Zh => "结束时间：",
     }
 }
 
-pub fn detail_val_managed(state: &str, target_branch: &str, target_wt: &str, lang: Lang) -> String {
+pub(crate) fn detail_val_managed(
+    state: &str,
+    target_branch: &str,
+    target_wt: &str,
+    lang: Lang,
+) -> String {
     let st = workspace_state_label(state, lang);
     format!("{st} → {target_branch} ({target_wt})")
 }
 
-pub fn detail_val_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
+pub(crate) fn detail_val_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
     let lbl = worktree_status_label(wt, lang);
     match lang {
         Lang::En => format!("{lbl} (press w to inspect)"),
@@ -794,110 +804,37 @@ pub fn detail_val_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
     }
 }
 
-pub fn detail_val_heartbeat(rel: &str, local_ts: &str, lang: Lang) -> String {
+pub(crate) fn detail_val_heartbeat(rel: &str, local_ts: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("{rel} ({local_ts})"),
         Lang::Zh => format!("{rel}（{local_ts}）"),
     }
 }
 
-pub fn detail_val_lease(rel: &str, local_ts: &str, lang: Lang) -> String {
+pub(crate) fn detail_val_lease(rel: &str, local_ts: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("{rel} (until {local_ts})"),
         Lang::Zh => format!("{rel}（至 {local_ts}）"),
     }
 }
 
-pub fn detail_field_project(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_project(lang))
-}
-
-pub fn detail_field_worktree(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_worktree(lang))
-}
-
-pub fn detail_field_branch(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_branch(lang))
-}
-
-pub fn detail_field_managed(
-    state: &str,
-    target_branch: &str,
-    target_wt: &str,
-    lang: Lang,
-) -> String {
-    format!(
-        "{}{}",
-        detail_key_managed(lang),
-        detail_val_managed(state, target_branch, target_wt, lang)
-    )
-}
-
-pub fn detail_field_merged(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_merged(lang))
-}
-
-pub fn detail_field_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
-    format!(
-        "{}{}",
-        detail_key_leftover(lang),
-        detail_val_leftover(wt, lang)
-    )
-}
-
-pub fn detail_field_resumed(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_resumed(lang))
-}
-
-pub fn detail_field_heartbeat(rel: &str, raw: &str, lang: Lang) -> String {
-    format!(
-        "{}{}",
-        detail_key_heartbeat(lang),
-        detail_val_heartbeat(rel, raw, lang)
-    )
-}
-
-pub fn detail_field_lease(rel: &str, raw: &str, lang: Lang) -> String {
-    format!(
-        "{}{}",
-        detail_key_lease(lang),
-        detail_val_lease(rel, raw, lang)
-    )
-}
-
-pub fn detail_field_session(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_session(lang))
-}
-
-pub fn detail_field_agent(agent: &str, native: &str, lang: Lang) -> String {
-    format!("{}{agent} / {native}", detail_key_agent(lang))
-}
-
-pub fn detail_field_started(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_started(lang))
-}
-
-pub fn detail_field_finished(val: &str, lang: Lang) -> String {
-    format!("{}{val}", detail_key_finished(lang))
-}
-
 // --- Banners & Notices ---
 
-pub fn notice_refresh_error(updated: &str, err: &str, lang: Lang) -> String {
+pub(crate) fn notice_refresh_error(updated: &str, err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Refresh error · showing {updated} snapshot | {err}"),
         Lang::Zh => format!("刷新出错 · 显示 {updated} 快照 | {err}"),
     }
 }
 
-pub fn notice_initial_load_failed(err: &str, lang: Lang) -> String {
+pub(crate) fn notice_initial_load_failed(err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Initial load failed | {err}"),
         Lang::Zh => format!("首次加载失败 | {err}"),
     }
 }
 
-pub fn notice_corrupt_active(count: usize, file: &str, lang: Lang) -> String {
+pub(crate) fn notice_corrupt_active(count: usize, file: &str, lang: Lang) -> String {
     match lang {
         Lang::En => {
             format!("Corrupt active ledger ({count}): {file} (press ! to inspect/quarantine)")
@@ -906,7 +843,7 @@ pub fn notice_corrupt_active(count: usize, file: &str, lang: Lang) -> String {
     }
 }
 
-pub fn notice_corrupt_history(count: usize, file: &str, lang: Lang) -> String {
+pub(crate) fn notice_corrupt_history(count: usize, file: &str, lang: Lang) -> String {
     match lang {
         Lang::En => {
             format!("Corrupt history ledger ({count}): {file} (press ! to inspect/quarantine/mute)")
@@ -915,58 +852,44 @@ pub fn notice_corrupt_history(count: usize, file: &str, lang: Lang) -> String {
     }
 }
 
-pub fn notice_filter_editing(text: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Filter: {text}_  (Enter confirm · Esc clear)"),
-        Lang::Zh => format!("筛选：{text}_  （Enter 确认 · Esc 清除）"),
-    }
-}
-
-pub fn notice_filter_active(text: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Filter: {text}  (/ edit · Esc clear)"),
-        Lang::Zh => format!("筛选：{text}  （/ 编辑 · Esc 清除）"),
-    }
-}
-
 // --- Modals ---
 
-pub fn stop_modal_title(lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Abandon Active Lease?",
         Lang::Zh => "放弃活跃租约？",
     }
 }
 
-pub fn stop_modal_project(proj: &str, lang: Lang) -> String {
+pub(crate) fn stop_modal_project(proj: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Project: {proj}"),
         Lang::Zh => format!("项目：{proj}"),
     }
 }
 
-pub fn stop_modal_desc_1(lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_desc_1(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Releases coordination scopes and archives as abandoned.",
         Lang::Zh => "释放协调范围并将该会话归档为已放弃。",
     }
 }
 
-pub fn stop_modal_desc_2(lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_desc_2(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Does NOT terminate agent processes or delete worktrees/files.",
         Lang::Zh => "不会终止 Agent 进程，也不会删除工作树或文件。",
     }
 }
 
-pub fn stop_modal_keys(lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_keys(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Tab / ←→ choose · Enter confirm · y abandon · Esc cancel",
         Lang::Zh => "Tab / ←→ 选择 · Enter 确认 · y 放弃 · Esc 取消",
     }
 }
 
-pub fn stop_modal_cancel_btn(selected_confirm: bool, lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_cancel_btn(selected_confirm: bool, lang: Lang) -> &'static str {
     match (lang, selected_confirm) {
         (Lang::En, true) => " Cancel ",
         (Lang::En, false) => "[Cancel]",
@@ -975,7 +898,7 @@ pub fn stop_modal_cancel_btn(selected_confirm: bool, lang: Lang) -> &'static str
     }
 }
 
-pub fn stop_modal_confirm_btn(selected_confirm: bool, lang: Lang) -> &'static str {
+pub(crate) const fn stop_modal_confirm_btn(selected_confirm: bool, lang: Lang) -> &'static str {
     match (lang, selected_confirm) {
         (Lang::En, true) => "[Abandon]",
         (Lang::En, false) => " Abandon ",
@@ -984,56 +907,56 @@ pub fn stop_modal_confirm_btn(selected_confirm: bool, lang: Lang) -> &'static st
     }
 }
 
-pub fn picker_modal_title(lang: Lang) -> &'static str {
+pub(crate) const fn picker_modal_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Switch Project",
         Lang::Zh => "切换项目",
     }
 }
 
-pub fn picker_search_line(query: &str, lang: Lang) -> String {
+pub(crate) fn picker_search_line(query: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Search: {query}_"),
         Lang::Zh => format!("搜索：{query}_"),
     }
 }
 
-pub fn picker_projects_count(count: usize, lang: Lang) -> String {
+pub(crate) fn picker_projects_count(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("  ({count} projects)"),
         Lang::Zh => format!("  （共 {count} 个项目）"),
     }
 }
 
-pub fn picker_empty(lang: Lang) -> &'static str {
+pub(crate) const fn picker_empty(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "No matching projects",
         Lang::Zh => "没有匹配的项目",
     }
 }
 
-pub fn picker_footer(lang: Lang) -> &'static str {
+pub(crate) const fn picker_footer(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Type to filter · ↑↓ select · Enter switch · Esc close",
         Lang::Zh => "输入筛选 · ↑↓ 选择 · Enter 切换 · Esc 关闭",
     }
 }
 
-pub fn worktrees_modal_title(count: usize, lang: Lang) -> String {
+pub(crate) fn worktrees_modal_title(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Residual Worktrees ({count})"),
         Lang::Zh => format!("残留工作树（{count}）"),
     }
 }
 
-pub fn worktrees_confirm_all_label(count: usize, lang: Lang) -> String {
+pub(crate) fn worktrees_confirm_all_label(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("all {count} reclaimable worktree(s)"),
         Lang::Zh => format!("全部 {count} 个可回收工作树"),
     }
 }
 
-pub fn worktrees_confirm_prompt(label: &str, lang: Lang) -> String {
+pub(crate) fn worktrees_confirm_prompt(label: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!(
             "Reclaim {label} (non-forced git worktree remove + branch -d)? y/Enter confirm · n/Esc cancel"
@@ -1044,14 +967,14 @@ pub fn worktrees_confirm_prompt(label: &str, lang: Lang) -> String {
     }
 }
 
-pub fn worktrees_safety_note(lang: Lang) -> &'static str {
+pub(crate) const fn worktrees_safety_note(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Safety: x/X reclaims merged clean worktrees only (never --force or -D)",
         Lang::Zh => "安全提示：x/X 仅回收已合并且干净的工作树（绝不使用 --force 或 -D）",
     }
 }
 
-pub fn worktrees_footer(lang: Lang) -> &'static str {
+pub(crate) const fn worktrees_footer(lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
             "↑↓ select · x reclaim · X reclaim all · c copy cmd · o open shell · r refresh · Esc back"
@@ -1060,14 +983,14 @@ pub fn worktrees_footer(lang: Lang) -> &'static str {
     }
 }
 
-pub fn corrupt_modal_title(count: usize, lang: Lang) -> String {
+pub(crate) fn corrupt_modal_title(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Corrupt Ledger Records ({count})"),
         Lang::Zh => format!("损坏的账本记录（{count}）"),
     }
 }
 
-pub fn corrupt_loc_badge(is_history: bool, lang: Lang) -> &'static str {
+pub(crate) const fn corrupt_loc_badge(is_history: bool, lang: Lang) -> &'static str {
     match (lang, is_history) {
         (Lang::En, true) => "[history]",
         (Lang::En, false) => "[active] ",
@@ -1076,21 +999,21 @@ pub fn corrupt_loc_badge(is_history: bool, lang: Lang) -> &'static str {
     }
 }
 
-pub fn corrupt_muted_tag(lang: Lang) -> &'static str {
+pub(crate) const fn corrupt_muted_tag(lang: Lang) -> &'static str {
     match lang {
         Lang::En => " (muted)",
         Lang::Zh => "（已静默）",
     }
 }
 
-pub fn corrupt_confirm_all_label(count: usize, lang: Lang) -> String {
+pub(crate) fn corrupt_confirm_all_label(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("all {count} record(s)"),
         Lang::Zh => format!("全部 {count} 条记录"),
     }
 }
 
-pub fn corrupt_confirm_prompt(label: &str, lang: Lang) -> String {
+pub(crate) fn corrupt_confirm_prompt(label: &str, lang: Lang) -> String {
     match lang {
         Lang::En => {
             format!("Move {label} to corrupt/? (preserves original file) y confirm · n/Esc cancel")
@@ -1101,7 +1024,7 @@ pub fn corrupt_confirm_prompt(label: &str, lang: Lang) -> String {
     }
 }
 
-pub fn corrupt_info_note(lang: Lang) -> &'static str {
+pub(crate) const fn corrupt_info_note(lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
             "Quarantined files move to .agent-coordination/corrupt/ with .meta.json diagnostics"
@@ -1110,7 +1033,7 @@ pub fn corrupt_info_note(lang: Lang) -> &'static str {
     }
 }
 
-pub fn corrupt_footer(lang: Lang) -> &'static str {
+pub(crate) const fn corrupt_footer(lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
             "↑↓ select · i mute/unmute · I mute history · x quarantine · X quarantine all · Esc back"
@@ -1122,7 +1045,7 @@ pub fn corrupt_footer(lang: Lang) -> &'static str {
 // --- Help Overlay ---
 
 #[derive(Debug, Clone)]
-pub struct HelpEntry {
+pub(crate) struct HelpEntry {
     pub key: &'static str,
     pub desc: &'static str,
     pub badge: Option<&'static str>,
@@ -1131,147 +1054,163 @@ pub struct HelpEntry {
 }
 
 #[derive(Debug, Clone)]
-pub struct HelpSection {
+pub(crate) struct HelpSection {
     pub title: &'static str,
     pub entries: Vec<HelpEntry>,
 }
 
-pub fn help_modal_title(lang: Lang) -> String {
+pub(crate) fn help_modal_title(lang: Lang) -> String {
     match lang {
         Lang::En => format!("Help · coord v{VERSION}"),
         Lang::Zh => format!("帮助 · coord v{VERSION}"),
     }
 }
 
-pub fn help_sections(global_mode: bool, motion: bool, lang: Lang) -> (HelpSection, HelpSection) {
-    let entry = |key: &'static str, desc: &'static str| HelpEntry {
+const fn help_entry(key: &'static str, desc: &'static str) -> HelpEntry {
+    HelpEntry {
         key,
         desc,
         badge: None,
         badge_active: false,
         click_key: None,
-    };
-    let toggle_entry =
-        |key: &'static str, desc: &'static str, badge: &'static str, active: bool, ch: char| {
-            HelpEntry {
-                key,
-                desc,
-                badge: Some(badge),
-                badge_active: active,
-                click_key: Some(ch),
-            }
-        };
-
-    match lang {
-        Lang::En => {
-            let mut left = vec![
-                entry("j / k, ↑ / ↓", "Select / scroll detail"),
-                entry("h / l", "Active / History view"),
-                entry("Tab / S-Tab", "Cycle pane focus"),
-            ];
-            if global_mode {
-                left.push(entry("[ / ] / 0-9", "Step / jump project"));
-                left.push(entry("p", "Fuzzy project picker"));
-                left.push(entry("b", "Toggle project sidebar"));
-            }
-            left.extend([
-                entry("/", "Filter by keyword"),
-                entry("f / a", "History filter / load all"),
-                entry("Home / End", "First / last session"),
-                entry("PgUp / PgDn", "Scroll detail 5 lines"),
-            ]);
-            let right = vec![
-                entry("c", "Copy resume command"),
-                entry("o / g", "Open shell / resume agent"),
-                entry("w", "Residual worktrees"),
-                entry("!", "Corrupt ledger records"),
-                entry("x", "Abandon active lease"),
-                entry("r", "Refresh now"),
-                toggle_entry(
-                    "m",
-                    "Motion",
-                    if motion { "[On]" } else { "[Off]" },
-                    motion,
-                    'm',
-                ),
-                toggle_entry("L", "Language", "[English]", true, 'L'),
-                entry("q / Esc", "Quit / close overlay"),
-            ];
-            (
-                HelpSection {
-                    title: if global_mode {
-                        "Navigation & Projects"
-                    } else {
-                        "Navigation"
-                    },
-                    entries: left,
-                },
-                HelpSection {
-                    title: "Actions & Settings",
-                    entries: right,
-                },
-            )
-        }
-        Lang::Zh => {
-            let mut left = vec![
-                entry("j / k, ↑ / ↓", "选择 / 滚动详情"),
-                entry("h / l", "切换活跃 / 历史"),
-                entry("Tab / S-Tab", "切换焦点窗格"),
-            ];
-            if global_mode {
-                left.push(entry("[ / ] / 0-9", "切换 / 跳转项目"));
-                left.push(entry("p", "模糊搜索项目"));
-                left.push(entry("b", "折叠 / 展开项目栏"));
-            }
-            left.extend([
-                entry("/", "关键词筛选"),
-                entry("f / a", "历史筛选 / 加载全部"),
-                entry("Home / End", "首条 / 末条会话"),
-                entry("PgUp / PgDn", "详情翻页（5 行）"),
-            ]);
-            let right = vec![
-                entry("c", "复制恢复命令"),
-                entry("o / g", "打开终端 / 恢复 Agent"),
-                entry("w", "残留工作树"),
-                entry("!", "损坏账本记录"),
-                entry("x", "放弃活跃租约"),
-                entry("r", "立即刷新"),
-                toggle_entry(
-                    "m",
-                    "动画效果",
-                    if motion { "[开]" } else { "[关]" },
-                    motion,
-                    'm',
-                ),
-                toggle_entry("L", "界面语言", "[中文]", true, 'L'),
-                entry("q / Esc", "退出 / 关闭浮层"),
-            ];
-            (
-                HelpSection {
-                    title: if global_mode {
-                        "导航与项目"
-                    } else {
-                        "导航"
-                    },
-                    entries: left,
-                },
-                HelpSection {
-                    title: "操作与设置",
-                    entries: right,
-                },
-            )
-        }
     }
 }
 
-pub fn help_mouse_note(lang: Lang) -> &'static str {
+const fn help_toggle_entry(
+    key: &'static str,
+    desc: &'static str,
+    badge: &'static str,
+    active: bool,
+    ch: char,
+) -> HelpEntry {
+    HelpEntry {
+        key,
+        desc,
+        badge: Some(badge),
+        badge_active: active,
+        click_key: Some(ch),
+    }
+}
+
+fn help_sections_en(global_mode: bool, motion: bool) -> (HelpSection, HelpSection) {
+    let mut left = vec![
+        help_entry("j / k, ↑ / ↓", "Select / scroll detail"),
+        help_entry("h / l", "Active / History view"),
+        help_entry("Tab / S-Tab", "Cycle pane focus"),
+    ];
+    if global_mode {
+        left.push(help_entry("[ / ] / 0-9", "Step / jump project"));
+        left.push(help_entry("p", "Fuzzy project picker"));
+        left.push(help_entry("b", "Toggle project sidebar"));
+    }
+    left.extend([
+        help_entry("/", "Filter by keyword"),
+        help_entry("f / a", "History filter / load all"),
+        help_entry("Home / End", "First / last session"),
+        help_entry("PgUp / PgDn", "Scroll detail 5 lines"),
+    ]);
+    let right = vec![
+        help_entry("c", "Copy resume command"),
+        help_entry("o / g", "Open shell / resume agent"),
+        help_entry("w", "Residual worktrees"),
+        help_entry("!", "Corrupt ledger records"),
+        help_entry("x", "Abandon active lease"),
+        help_entry("r", "Refresh now"),
+        help_toggle_entry(
+            "m",
+            "Motion",
+            if motion { "[On]" } else { "[Off]" },
+            motion,
+            'm',
+        ),
+        help_toggle_entry("L", "Language", "[English]", true, 'L'),
+        help_entry("q / Esc", "Quit / close overlay"),
+    ];
+    (
+        HelpSection {
+            title: if global_mode {
+                "Navigation & Projects"
+            } else {
+                "Navigation"
+            },
+            entries: left,
+        },
+        HelpSection {
+            title: "Actions & Settings",
+            entries: right,
+        },
+    )
+}
+
+fn help_sections_zh(global_mode: bool, motion: bool) -> (HelpSection, HelpSection) {
+    let mut left = vec![
+        help_entry("j / k, ↑ / ↓", "选择 / 滚动详情"),
+        help_entry("h / l", "切换活跃 / 历史"),
+        help_entry("Tab / S-Tab", "切换焦点窗格"),
+    ];
+    if global_mode {
+        left.push(help_entry("[ / ] / 0-9", "切换 / 跳转项目"));
+        left.push(help_entry("p", "模糊搜索项目"));
+        left.push(help_entry("b", "折叠 / 展开项目栏"));
+    }
+    left.extend([
+        help_entry("/", "关键词筛选"),
+        help_entry("f / a", "历史筛选 / 加载全部"),
+        help_entry("Home / End", "首条 / 末条会话"),
+        help_entry("PgUp / PgDn", "详情翻页（5 行）"),
+    ]);
+    let right = vec![
+        help_entry("c", "复制恢复命令"),
+        help_entry("o / g", "打开终端 / 恢复 Agent"),
+        help_entry("w", "残留工作树"),
+        help_entry("!", "损坏账本记录"),
+        help_entry("x", "放弃活跃租约"),
+        help_entry("r", "立即刷新"),
+        help_toggle_entry(
+            "m",
+            "动画效果",
+            if motion { "[开]" } else { "[关]" },
+            motion,
+            'm',
+        ),
+        help_toggle_entry("L", "界面语言", "[中文]", true, 'L'),
+        help_entry("q / Esc", "退出 / 关闭浮层"),
+    ];
+    (
+        HelpSection {
+            title: if global_mode {
+                "导航与项目"
+            } else {
+                "导航"
+            },
+            entries: left,
+        },
+        HelpSection {
+            title: "操作与设置",
+            entries: right,
+        },
+    )
+}
+
+pub(crate) fn help_sections(
+    global_mode: bool,
+    motion: bool,
+    lang: Lang,
+) -> (HelpSection, HelpSection) {
+    match lang {
+        Lang::En => help_sections_en(global_mode, motion),
+        Lang::Zh => help_sections_zh(global_mode, motion),
+    }
+}
+
+pub(crate) const fn help_mouse_note(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Mouse: click tabs, projects, rows, or L / m above; wheel scrolls",
         Lang::Zh => "鼠标：点击标签、项目、列表项或上方 L / m；滚轮滚动",
     }
 }
 
-pub fn help_footer_hint(scrollable: bool, lang: Lang) -> &'static str {
+pub(crate) const fn help_footer_hint(scrollable: bool, lang: Lang) -> &'static str {
     match (lang, scrollable) {
         (Lang::En, false) => "L language · m motion · ? / Esc close",
         (Lang::En, true) => "↑↓ scroll · L language · m motion · ? / Esc close",
@@ -1282,21 +1221,21 @@ pub fn help_footer_hint(scrollable: bool, lang: Lang) -> &'static str {
 
 // --- Status Toasts & Action Messages ---
 
-pub fn msg_project_unreadable(err: &str, lang: Lang) -> String {
+pub(crate) fn msg_project_unreadable(err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Project unreadable: {err}"),
         Lang::Zh => format!("无法读取项目：{err}"),
     }
 }
 
-pub fn msg_refresh_failed(err: &str, lang: Lang) -> String {
+pub(crate) fn msg_refresh_failed(err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Refresh failed (keeping previous data): {err}"),
         Lang::Zh => format!("刷新失败（保留上次数据）：{err}"),
     }
 }
 
-pub fn msg_action_failed(kind: JobKind, err: &str, lang: Lang) -> String {
+pub(crate) fn msg_action_failed(kind: JobKind, err: &str, lang: Lang) -> String {
     let action = busy_text(kind, lang);
     match lang {
         Lang::En => format!("{action} failed: {err}"),
@@ -1304,28 +1243,28 @@ pub fn msg_action_failed(kind: JobKind, err: &str, lang: Lang) -> String {
     }
 }
 
-pub fn msg_copied(label: &str, lang: Lang) -> String {
+pub(crate) fn msg_copied(label: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("✓ Copied: {label}"),
         Lang::Zh => format!("✓ 已复制：{label}"),
     }
 }
 
-pub fn msg_opened_terminal(provider: &str, label: &str, lang: Lang) -> String {
+pub(crate) fn msg_opened_terminal(provider: &str, label: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("✓ Opened in {provider}: {label}"),
         Lang::Zh => format!("✓ 已在 {provider} 打开：{label}"),
     }
 }
 
-pub fn msg_quarantined(count: usize, lang: Lang) -> String {
+pub(crate) fn msg_quarantined(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("✓ Quarantined {count} corrupt record(s) to corrupt/"),
         Lang::Zh => format!("✓ 已隔离 {count} 条损坏记录到 corrupt/"),
     }
 }
 
-pub fn msg_reclaimed(reclaimed: usize, skipped: usize, lang: Lang) -> String {
+pub(crate) fn msg_reclaimed(reclaimed: usize, skipped: usize, lang: Lang) -> String {
     match (lang, skipped > 0) {
         (Lang::En, true) => format!("✓ Reclaimed {reclaimed} worktree(s) ({skipped} skipped)"),
         (Lang::En, false) => format!("✓ Reclaimed {reclaimed} worktree(s)"),
@@ -1334,28 +1273,28 @@ pub fn msg_reclaimed(reclaimed: usize, skipped: usize, lang: Lang) -> String {
     }
 }
 
-pub fn msg_abandoned_lease(lang: Lang) -> &'static str {
+pub(crate) const fn msg_abandoned_lease(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "✓ Abandoned coordination lease (agent process left untouched)",
         Lang::Zh => "✓ 已放弃协调租约（未终止 Agent 进程）",
     }
 }
 
-pub fn msg_loading_more_history(limit: usize, lang: Lang) -> String {
+pub(crate) fn msg_loading_more_history(limit: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Loading latest {limit} history entries…"),
         Lang::Zh => format!("正在加载最近 {limit} 条历史记录…"),
     }
 }
 
-pub fn msg_wait_current_action(lang: Lang) -> &'static str {
+pub(crate) const fn msg_wait_current_action(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Wait for the current action to finish",
         Lang::Zh => "请等待当前操作完成",
     }
 }
 
-pub fn msg_cannot_reclaim(branch: &str, status_label: &str, lang: Lang) -> String {
+pub(crate) fn msg_cannot_reclaim(branch: &str, status_label: &str, lang: Lang) -> String {
     match lang {
         Lang::En => {
             format!("Cannot reclaim {branch} ({status_label}) automatically; inspect first")
@@ -1364,63 +1303,63 @@ pub fn msg_cannot_reclaim(branch: &str, status_label: &str, lang: Lang) -> Strin
     }
 }
 
-pub fn msg_no_reclaimable_worktrees(lang: Lang) -> &'static str {
+pub(crate) const fn msg_no_reclaimable_worktrees(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "No reclaimable (merged and clean) worktrees to prune",
         Lang::Zh => "没有可回收（已合并且干净）的工作树",
     }
 }
 
-pub fn msg_restored_alert(fname: &str, lang: Lang) -> String {
+pub(crate) fn msg_restored_alert(fname: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Restored alert: {fname}"),
         Lang::Zh => format!("已恢复告警：{fname}"),
     }
 }
 
-pub fn msg_muted_alert(fname: &str, lang: Lang) -> String {
+pub(crate) fn msg_muted_alert(fname: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Muted alert for this session: {fname}"),
         Lang::Zh => format!("本次会话已静默告警：{fname}"),
     }
 }
 
-pub fn msg_muted_history_alerts(count: usize, lang: Lang) -> String {
+pub(crate) fn msg_muted_history_alerts(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Muted {count} corrupt history alert(s)"),
         Lang::Zh => format!("已静默 {count} 条损坏历史告警"),
     }
 }
 
-pub fn msg_no_corrupt_history_to_mute(lang: Lang) -> &'static str {
+pub(crate) const fn msg_no_corrupt_history_to_mute(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "No corrupt history records to mute",
         Lang::Zh => "没有可静默的损坏历史记录",
     }
 }
 
-pub fn msg_writing_ledger(lang: Lang) -> &'static str {
+pub(crate) const fn msg_writing_ledger(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Writing ledger; wait for operation to complete",
         Lang::Zh => "正在写入账本，请等待操作完成",
     }
 }
 
-pub fn msg_no_corrupt_records(lang: Lang) -> &'static str {
+pub(crate) const fn msg_no_corrupt_records(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "No corrupt ledger records",
         Lang::Zh => "没有损坏的账本记录",
     }
 }
 
-pub fn msg_no_residual_worktrees(lang: Lang) -> &'static str {
+pub(crate) const fn msg_no_residual_worktrees(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "No residual managed worktrees",
         Lang::Zh => "没有残留的托管工作树",
     }
 }
 
-pub fn msg_motion_toggled(enabled: bool, lang: Lang) -> &'static str {
+pub(crate) const fn msg_motion_toggled(enabled: bool, lang: Lang) -> &'static str {
     match (lang, enabled) {
         (Lang::En, true) => "Motion enabled",
         (Lang::En, false) => "Motion disabled",
@@ -1429,42 +1368,42 @@ pub fn msg_motion_toggled(enabled: bool, lang: Lang) -> &'static str {
     }
 }
 
-pub fn msg_copy_no_session(lang: Lang) -> &'static str {
+pub(crate) const fn msg_copy_no_session(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Copy failed: no session selected",
         Lang::Zh => "复制失败：未选中会话",
     }
 }
 
-pub fn msg_copy_failed(err: &str, lang: Lang) -> String {
+pub(crate) fn msg_copy_failed(err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Copy failed: {err}"),
         Lang::Zh => format!("复制失败：{err}"),
     }
 }
 
-pub fn msg_open_no_session(lang: Lang) -> &'static str {
+pub(crate) const fn msg_open_no_session(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Open failed: no session selected",
         Lang::Zh => "打开失败：未选中会话",
     }
 }
 
-pub fn msg_resume_no_session(lang: Lang) -> &'static str {
+pub(crate) const fn msg_resume_no_session(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Resume failed: no session selected",
         Lang::Zh => "恢复失败：未选中会话",
     }
 }
 
-pub fn msg_resume_failed(err: &str, lang: Lang) -> String {
+pub(crate) fn msg_resume_failed(err: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("Resume failed: {err}"),
         Lang::Zh => format!("恢复失败：{err}"),
     }
 }
 
-pub fn msg_history_filter(filter: HistoryFilter, lang: Lang) -> &'static str {
+pub(crate) const fn msg_history_filter(filter: HistoryFilter, lang: Lang) -> &'static str {
     match (lang, filter) {
         (Lang::En, HistoryFilter::All) => "Showing all history",
         (Lang::En, HistoryFilter::Completed) => "Showing completed only",
@@ -1475,42 +1414,42 @@ pub fn msg_history_filter(filter: HistoryFilter, lang: Lang) -> &'static str {
     }
 }
 
-pub fn msg_already_full_history(lang: Lang) -> &'static str {
+pub(crate) const fn msg_already_full_history(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Already showing full history",
         Lang::Zh => "已显示全部历史",
     }
 }
 
-pub fn msg_loading_full_history(lang: Lang) -> &'static str {
+pub(crate) const fn msg_loading_full_history(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Loading full history…",
         Lang::Zh => "正在加载全部历史…",
     }
 }
 
-pub fn msg_inspect_cmd(status_label: &str, cmd: &str, lang: Lang) -> String {
+pub(crate) fn msg_inspect_cmd(status_label: &str, cmd: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("inspect ({status_label}): {cmd}"),
         Lang::Zh => format!("检查（{status_label}）：{cmd}"),
     }
 }
 
-pub fn msg_skipped_worktree(branch: &str, reason: &str, lang: Lang) -> String {
+pub(crate) fn msg_skipped_worktree(branch: &str, reason: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("skipped {branch}: {reason}"),
         Lang::Zh => format!("已跳过 {branch}：{reason}"),
     }
 }
 
-pub fn msg_ledger_unknown(lang: Lang) -> &'static str {
+pub(crate) const fn msg_ledger_unknown(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "cannot determine coordination ledger for target repository",
         Lang::Zh => "无法确定目标仓库的协调账本",
     }
 }
 
-pub fn msg_clipboard_unavailable(lang: Lang) -> &'static str {
+pub(crate) const fn msg_clipboard_unavailable(lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
             "clipboard unavailable: install pbcopy/wl-copy/xclip/xsel or run in an OSC 52 terminal"
@@ -1519,14 +1458,12 @@ pub fn msg_clipboard_unavailable(lang: Lang) -> &'static str {
     }
 }
 
-pub fn msg_lang_switched(
+pub(crate) const fn msg_lang_switched(
     lang: Lang,
     override_source: Option<LangSource>,
     save_failed: bool,
 ) -> &'static str {
     match (lang, override_source, save_failed) {
-        (Lang::En, None, false) => "✓ Switched to English",
-        (Lang::Zh, None, false) => "✓ 已切换为中文",
         (Lang::En, None, true) => "Switched to English (session only: failed to save preference)",
         (Lang::Zh, None, true) => "已切换为中文（仅本次生效：无法保存偏好）",
         (Lang::En, Some(LangSource::CliFlag), _) => {
@@ -1543,12 +1480,12 @@ pub fn msg_lang_switched(
         (Lang::Zh, Some(LangSource::Config), _) => {
             "已切换为中文（仅本次生效：config.toml 已指定 language）"
         }
-        (Lang::En, Some(_), _) => "✓ Switched to English",
-        (Lang::Zh, Some(_), _) => "✓ 已切换为中文",
+        (Lang::En, None, false) | (Lang::En, Some(_), _) => "✓ Switched to English",
+        (Lang::Zh, None, false) | (Lang::Zh, Some(_), _) => "✓ 已切换为中文",
     }
 }
 
-pub fn localize_integration_error(err: &str, lang: Lang) -> String {
+pub(crate) fn localize_integration_error(err: &str, lang: Lang) -> String {
     if lang == Lang::En {
         return err.to_string();
     }

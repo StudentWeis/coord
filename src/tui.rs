@@ -1,4 +1,6 @@
+/// Dashboard application state, key/mouse handlers, and detail builders.
 pub mod app;
+/// Ratatui rendering views for the multi-project dashboard.
 pub mod view;
 
 use crate::error::{CoordinationError, Result};
@@ -48,7 +50,49 @@ fn write_escape_sequence(seq: &str) {
     let _ = stdout.flush();
 }
 
-pub fn run_dashboard(
+fn handle_terminal_event(
+    app: &mut DashboardApp,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    needs_draw: &mut bool,
+) -> Result<bool> {
+    if !event::poll(Duration::from_millis(120))
+        .map_err(|e| CoordinationError::new(format!("dashboard input poll failed: {e}")))?
+    {
+        return Ok(true);
+    }
+    match event::read()
+        .map_err(|e| CoordinationError::new(format!("dashboard input read failed: {e}")))?
+    {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if !app.handle_key(key) {
+                return Ok(false);
+            }
+            *needs_draw = true;
+        }
+        Event::Mouse(mouse) => {
+            let actionable = matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+            );
+            if !app.handle_mouse(mouse) {
+                return Ok(false);
+            }
+            if actionable {
+                *needs_draw = true;
+            }
+        }
+        Event::Resize(_, _) => {
+            let _ = terminal.clear();
+            *needs_draw = true;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+pub(crate) fn run_dashboard(
     state_dir: Option<PathBuf>,
     global_mode: bool,
     current_repo: Option<PathBuf>,
@@ -75,8 +119,7 @@ pub fn run_dashboard(
             pid: std::process::id(),
             time: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+                .map_or(0, |d| d.as_secs()),
         });
 
     let _guard = TerminalGuard::enter().map_err(|e| {
@@ -149,38 +192,8 @@ pub fn run_dashboard(
             last_anim_frame = Some(current_anim_frame);
         }
 
-        if event::poll(Duration::from_millis(120))
-            .map_err(|e| CoordinationError::new(format!("dashboard input poll failed: {e}")))?
-        {
-            match event::read()
-                .map_err(|e| CoordinationError::new(format!("dashboard input read failed: {e}")))?
-            {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if !app.handle_key(key) {
-                        break;
-                    }
-                    needs_draw = true;
-                }
-                Event::Mouse(mouse) => {
-                    let actionable = matches!(
-                        mouse.kind,
-                        MouseEventKind::Down(MouseButton::Left)
-                            | MouseEventKind::ScrollUp
-                            | MouseEventKind::ScrollDown
-                    );
-                    if !app.handle_mouse(mouse) {
-                        break;
-                    }
-                    if actionable {
-                        needs_draw = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    let _ = terminal.clear();
-                    needs_draw = true;
-                }
-                _ => {}
-            }
+        if !handle_terminal_event(&mut app, &mut terminal, &mut needs_draw)? {
+            break;
         }
     }
 

@@ -9,19 +9,19 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_LEASE_MINUTES: u32 = 120;
-pub const DEFAULT_HISTORY_LIMIT: usize = 10;
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const DEFAULT_LEASE_MINUTES: u32 = 120;
+pub(crate) const DEFAULT_HISTORY_LIMIT: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ActiveStatus {
+pub(crate) enum ActiveStatus {
     Working,
     Blocked,
 }
 
 impl ActiveStatus {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Working => "working",
             Self::Blocked => "blocked",
@@ -31,14 +31,14 @@ impl ActiveStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FinishResult {
+pub(crate) enum FinishResult {
     Completed,
     Abandoned,
     Superseded,
 }
 
 impl FinishResult {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
             Self::Abandoned => "abandoned",
@@ -48,14 +48,14 @@ impl FinishResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingIntegration {
+pub(crate) struct PendingIntegration {
     pub source_commit: String,
     pub target_base: String,
     pub integrated_commit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkspacePhase {
+pub(crate) enum WorkspacePhase {
     Preparing,
     Ready {
         pending_integration: Option<PendingIntegration>,
@@ -66,18 +66,8 @@ pub enum WorkspacePhase {
     },
 }
 
-impl WorkspacePhase {
-    pub fn state_name(&self) -> &'static str {
-        match self {
-            Self::Preparing => "preparing",
-            Self::Ready { .. } => "ready",
-            Self::Integrated { .. } => "integrated",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManagedWorkspace {
+pub(crate) struct ManagedWorkspace {
     pub target_worktree: String,
     pub target_branch: String,
     pub base_commit: String,
@@ -200,12 +190,12 @@ fn default_agent() -> String {
     "unknown".to_string()
 }
 
-fn default_lease_minutes() -> u32 {
+const fn default_lease_minutes() -> u32 {
     DEFAULT_LEASE_MINUTES
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveRecord {
+pub(crate) struct ActiveRecord {
     pub schema_version: u32,
     pub session_id: String,
     #[serde(default = "default_agent")]
@@ -236,7 +226,7 @@ pub struct ActiveRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryRecord {
+pub(crate) struct HistoryRecord {
     pub schema_version: u32,
     pub session_id: String,
     #[serde(default = "default_agent")]
@@ -345,7 +335,7 @@ fn validate_common_fields(f: &CommonRecordFields<'_>) -> Result<()> {
 }
 
 impl ActiveRecord {
-    pub fn parse_and_validate(raw: &str, expected_id: &str) -> Result<Self> {
+    pub(crate) fn parse_and_validate(raw: &str, expected_id: &str) -> Result<Self> {
         let record: Self = serde_json::from_str(raw)
             .map_err(|e| CoordinationError::new(format!("invalid active record: {e}")))?;
         validate_common_fields(&CommonRecordFields {
@@ -371,23 +361,23 @@ impl ActiveRecord {
         Ok(record)
     }
 
-    pub fn is_stale(&self, now: DateTime<Utc>) -> Result<bool> {
+    pub(crate) fn is_stale(&self, now: DateTime<Utc>) -> Result<bool> {
         Ok(now >= parse_time(&self.lease_expires_at)?)
     }
 
-    pub fn renew_lease(&mut self, now: DateTime<Utc>) -> Result<()> {
+    pub(crate) fn renew_lease(&mut self, now: DateTime<Utc>) -> Result<()> {
         if !(1..=1440).contains(&self.lease_minutes) {
             return Err(CoordinationError::new("record has invalid lease_minutes"));
         }
         let formatted = format_time(now);
         let expires = format_time(now + Duration::minutes(i64::from(self.lease_minutes)));
-        self.heartbeat_at = formatted.clone();
+        self.heartbeat_at.clone_from(&formatted);
         self.updated_at = formatted;
         self.lease_expires_at = expires;
         Ok(())
     }
 
-    pub fn ignore_case(&self) -> bool {
+    pub(crate) fn ignore_case(&self) -> bool {
         let wt = Path::new(&self.worktree);
         if !wt.exists()
             && let Some(ref ws) = self.workspace
@@ -397,21 +387,7 @@ impl ActiveRecord {
         ignores_case(wt)
     }
 
-    pub fn pending_scopes(&self) -> Vec<String> {
-        let ignore_case = self.ignore_case();
-        self.write_scopes
-            .iter()
-            .filter(|scope| {
-                !self
-                    .held_scopes
-                    .iter()
-                    .any(|held| scope_contains(held, scope, ignore_case))
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub fn into_finished(
+    pub(crate) fn into_finished(
         self,
         result: FinishResult,
         summary: String,
@@ -444,7 +420,7 @@ impl ActiveRecord {
         }
     }
 
-    pub fn matches_archived_core(&self, history: &HistoryRecord) -> bool {
+    pub(crate) fn matches_archived_core(&self, history: &HistoryRecord) -> bool {
         self.schema_version == history.schema_version
             && self.session_id == history.session_id
             && self.agent == history.agent
@@ -465,7 +441,7 @@ impl ActiveRecord {
 }
 
 impl HistoryRecord {
-    pub fn parse_and_validate(raw: &str, expected_id: &str) -> Result<Self> {
+    pub(crate) fn parse_and_validate(raw: &str, expected_id: &str) -> Result<Self> {
         let record: Self = serde_json::from_str(raw)
             .map_err(|e| CoordinationError::new(format!("invalid history record: {e}")))?;
         if record.status != "finished" {
@@ -495,7 +471,7 @@ impl HistoryRecord {
         Ok(record)
     }
 
-    pub fn matches_retry(&self, candidate: &Self) -> bool {
+    pub(crate) fn matches_retry(&self, candidate: &Self) -> bool {
         self.schema_version == candidate.schema_version
             && self.session_id == candidate.session_id
             && self.agent == candidate.agent

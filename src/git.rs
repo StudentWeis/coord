@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize)]
-pub struct RepoState {
+pub(crate) struct RepoState {
     pub worktree: String,
     pub branch: Option<String>,
     pub head: Option<String>,
@@ -64,7 +64,7 @@ fn clean_git_command() -> Result<Command> {
     Ok(cmd)
 }
 
-pub fn git_output(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git_output(repo: &Path, args: &[&str]) -> String {
     let Ok(mut cmd) = clean_git_command() else {
         return String::new();
     };
@@ -83,7 +83,7 @@ pub fn git_output(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-pub fn git_run(repo: &Path, args: &[&str], input_text: Option<&str>) -> Result<String> {
+pub(crate) fn git_run(repo: &Path, args: &[&str], input_text: Option<&str>) -> Result<String> {
     let mut cmd = clean_git_command()?;
     cmd.arg("-C").arg(repo).args(args);
     if input_text.is_some() {
@@ -105,7 +105,7 @@ pub fn git_run(repo: &Path, args: &[&str], input_text: Option<&str>) -> Result<S
         let code = output.status.code().unwrap_or(1);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = if stderr.is_empty() { stdout } else { stderr };
         return Err(CoordinationError::with_code(
             "git-error",
             format!(
@@ -124,7 +124,7 @@ pub fn git_run(repo: &Path, args: &[&str], input_text: Option<&str>) -> Result<S
     Ok(text.trim_end_matches(['\r', '\n']).to_string())
 }
 
-pub fn find_repo(start: &Path) -> Result<PathBuf> {
+pub(crate) fn find_repo(start: &Path) -> Result<PathBuf> {
     let root = git_output(start, &["rev-parse", "--show-toplevel"]);
     if root.is_empty() {
         return Err(CoordinationError::new(format!(
@@ -136,7 +136,7 @@ pub fn find_repo(start: &Path) -> Result<PathBuf> {
     Ok(canonicalize_clean(&path).unwrap_or(path))
 }
 
-pub fn resolve_state_dir(repo: &Path, explicit: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn resolve_state_dir(repo: &Path, explicit: Option<&str>) -> Result<PathBuf> {
     let configured = explicit
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -175,7 +175,7 @@ pub fn resolve_state_dir(repo: &Path, explicit: Option<&str>) -> Result<PathBuf>
     Ok(clean_primary.join(".agent-coordination"))
 }
 
-pub fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
+pub(crate) fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
     match git_run(repo, &["merge-base", "--is-ancestor", older, newer], None) {
         Ok(_) => Ok(true),
         Err(err)
@@ -184,7 +184,7 @@ pub fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
                     .details
                     .as_ref()
                     .and_then(|d| d.get("returncode"))
-                    .and_then(|c| c.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     == Some(1) =>
         {
             Ok(false)
@@ -193,7 +193,7 @@ pub fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
     }
 }
 
-pub fn require_worktree(path: &Path, branch: &str) -> Result<()> {
+pub(crate) fn require_worktree(path: &Path, branch: &str) -> Result<()> {
     let top = find_repo(path)?;
     if !same_path(&top, path) {
         return Err(CoordinationError::new(format!(
@@ -213,7 +213,7 @@ pub fn require_worktree(path: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn git_common_dir(path: &Path) -> Result<PathBuf> {
+pub(crate) fn git_common_dir(path: &Path) -> Result<PathBuf> {
     let raw = git_run(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -222,7 +222,7 @@ pub fn git_common_dir(path: &Path) -> Result<PathBuf> {
     Ok(resolve_clean_or_lexical(Path::new(&raw)))
 }
 
-pub fn require_same_repository(source: &Path, target: &Path) -> Result<()> {
+pub(crate) fn require_same_repository(source: &Path, target: &Path) -> Result<()> {
     let left = git_common_dir(source)?;
     let right = git_common_dir(target)?;
     if !same_path(&left, &right) {
@@ -233,7 +233,7 @@ pub fn require_same_repository(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn inspect_repo_state(repo: &Path) -> RepoState {
+pub(crate) fn inspect_repo_state(repo: &Path) -> RepoState {
     let mut branch = None;
     let mut head = None;
     let mut dirty = false;
