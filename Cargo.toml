@@ -37,7 +37,7 @@ same-file = "1.0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27"
-toml = "1.2"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 unicode-normalization = "0.1.26"
 unicode-width = "0.2.3"
 
@@ -51,6 +51,9 @@ pkg-fmt = "zip"
 
 [package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
 pkg-fmt = "zip"
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "fat"
