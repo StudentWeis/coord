@@ -1,5 +1,5 @@
 use crate::registry::ResidualWorktree;
-use crate::tui::app::{HistoryFilter, JobKind};
+use crate::tui::app::{HistoryFilter, JobKind, PaneFocus};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -408,6 +408,86 @@ pub fn pane_details_hint(terminal_available: bool, lang: Lang) -> &'static str {
     }
 }
 
+pub fn footer_hints(
+    focus: PaneFocus,
+    global_mode: bool,
+    sidebar_visible: bool,
+    history_view: bool,
+    terminal_available: bool,
+    lang: Lang,
+) -> &'static str {
+    match (lang, focus) {
+        (Lang::En, PaneFocus::Projects) => {
+            "↑↓ project · Enter sessions · p search · b hide sidebar · ? help"
+        }
+        (Lang::Zh, PaneFocus::Projects) => "↑↓ 选项目 · Enter 进会话 · p 搜索 · b 隐藏栏 · ? 帮助",
+        (Lang::En, PaneFocus::Detail) if terminal_available => {
+            "↑↓/PgUpDn scroll · o/g open · c copy · Tab pane"
+        }
+        (Lang::En, PaneFocus::Detail) => "↑↓/PgUpDn scroll · c copy resume cmd · Tab pane",
+        (Lang::Zh, PaneFocus::Detail) if terminal_available => {
+            "↑↓/PgUpDn 滚动 · o/g 打开 · c 复制 · Tab 窗格"
+        }
+        (Lang::Zh, PaneFocus::Detail) => "↑↓/PgUpDn 滚动 · c 复制恢复命令 · Tab 窗格",
+        (Lang::En, PaneFocus::List) if history_view && global_mode && sidebar_visible => {
+            "↑↓ select · / search · f filter · a all · c copy · b sidebar · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) if history_view && global_mode => {
+            "↑↓ select · / search · f filter · p project · b sidebar · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) if history_view => {
+            "↑↓ select · / search · f filter · a all · c copy · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) if global_mode && terminal_available => {
+            "↑↓ select · / search · o/g open · c copy · x abandon · b sidebar · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) if global_mode => {
+            "↑↓ select · / search · c copy · x abandon · b sidebar · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) if terminal_available => {
+            "↑↓ select · / search · o/g open · c copy · x abandon · Tab detail"
+        }
+        (Lang::En, PaneFocus::List) => "↑↓ select · / search · c copy · x abandon · Tab detail",
+        (Lang::Zh, PaneFocus::List) if history_view && global_mode && sidebar_visible => {
+            "↑↓ 选择 · / 搜索 · f 筛选 · a 全部 · c 复制 · b 项目栏 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) if history_view && global_mode => {
+            "↑↓ 选择 · / 搜索 · f 筛选 · p 项目 · b 项目栏 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) if history_view => {
+            "↑↓ 选择 · / 搜索 · f 筛选 · a 全部 · c 复制 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) if global_mode && terminal_available => {
+            "↑↓ 选择 · / 搜索 · o/g 打开 · c 复制 · x 放弃 · b 项目栏 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) if global_mode => {
+            "↑↓ 选择 · / 搜索 · c 复制 · x 放弃 · b 项目栏 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) if terminal_available => {
+            "↑↓ 选择 · / 搜索 · o/g 打开 · c 复制 · x 放弃 · Tab 详情"
+        }
+        (Lang::Zh, PaneFocus::List) => "↑↓ 选择 · / 搜索 · c 复制 · x 放弃 · Tab 详情",
+    }
+}
+
+pub fn filter_bar_hint(editing: bool, shown: usize, total: usize, lang: Lang) -> String {
+    match (lang, editing) {
+        (Lang::En, true) => format!("{shown}/{total} · Enter confirm · Esc clear"),
+        (Lang::En, false) => format!("{shown}/{total} · / edit · Esc clear"),
+        (Lang::Zh, true) => format!("{shown}/{total} · Enter 确认 · Esc 清除"),
+        (Lang::Zh, false) => format!("{shown}/{total} · / 编辑 · Esc 清除"),
+    }
+}
+
+pub fn msg_sidebar_toggled(collapsed: bool, lang: Lang) -> &'static str {
+    match (lang, collapsed) {
+        (Lang::En, true) => "Projects sidebar hidden (press b to show)",
+        (Lang::En, false) => "Projects sidebar shown",
+        (Lang::Zh, true) => "已隐藏项目栏（按 b 恢复）",
+        (Lang::Zh, false) => "已显示项目栏",
+    }
+}
+
 pub fn status_badge_text(status: &str, expired: bool, lang: Lang) -> String {
     if expired {
         return match lang {
@@ -533,6 +613,27 @@ pub fn scope_marker(lang: Lang) -> &'static str {
     }
 }
 
+pub fn scope_waiting_tag(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => " (waiting)",
+        Lang::Zh => "（等待中）",
+    }
+}
+
+pub fn scope_ungranted_tag(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => " (ungranted)",
+        Lang::Zh => "（未授予）",
+    }
+}
+
+pub fn detail_managed_badge(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "[managed]",
+        Lang::Zh => "[托管工作树]",
+    }
+}
+
 pub fn detail_heading_blocked_by(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Blocked By",
@@ -589,25 +690,134 @@ pub fn detail_heading_metadata(lang: Lang) -> &'static str {
     }
 }
 
-pub fn detail_field_project(val: &str, lang: Lang) -> String {
+pub fn detail_key_project(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => format!("Project:  {val}"),
-        Lang::Zh => format!("项目：    {val}"),
+        Lang::En => "Project:   ",
+        Lang::Zh => "项目：    ",
     }
+}
+
+pub fn detail_key_worktree(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Worktree:  ",
+        Lang::Zh => "工作树：  ",
+    }
+}
+
+pub fn detail_key_branch(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Branch:    ",
+        Lang::Zh => "分支：    ",
+    }
+}
+
+pub fn detail_key_managed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Managed:   ",
+        Lang::Zh => "托管：    ",
+    }
+}
+
+pub fn detail_key_merged(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Merged:    ",
+        Lang::Zh => "合并提交：",
+    }
+}
+
+pub fn detail_key_leftover(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Leftover:  ",
+        Lang::Zh => "残留：    ",
+    }
+}
+
+pub fn detail_key_resumed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Resumed:   ",
+        Lang::Zh => "续接自：  ",
+    }
+}
+
+pub fn detail_key_heartbeat(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Heartbeat: ",
+        Lang::Zh => "心跳：    ",
+    }
+}
+
+pub fn detail_key_lease(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Lease:     ",
+        Lang::Zh => "租约：    ",
+    }
+}
+
+pub fn detail_key_session(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Session:   ",
+        Lang::Zh => "会话 ID： ",
+    }
+}
+
+pub fn detail_key_agent(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Agent:     ",
+        Lang::Zh => "Agent：   ",
+    }
+}
+
+pub fn detail_key_started(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Started:   ",
+        Lang::Zh => "开始时间：",
+    }
+}
+
+pub fn detail_key_finished(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Finished:  ",
+        Lang::Zh => "结束时间：",
+    }
+}
+
+pub fn detail_val_managed(state: &str, target_branch: &str, target_wt: &str, lang: Lang) -> String {
+    let st = workspace_state_label(state, lang);
+    format!("{st} → {target_branch} ({target_wt})")
+}
+
+pub fn detail_val_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
+    let lbl = worktree_status_label(wt, lang);
+    match lang {
+        Lang::En => format!("{lbl} (press w to inspect)"),
+        Lang::Zh => format!("{lbl}（按 w 查看）"),
+    }
+}
+
+pub fn detail_val_heartbeat(rel: &str, local_ts: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{rel} ({local_ts})"),
+        Lang::Zh => format!("{rel}（{local_ts}）"),
+    }
+}
+
+pub fn detail_val_lease(rel: &str, local_ts: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{rel} (until {local_ts})"),
+        Lang::Zh => format!("{rel}（至 {local_ts}）"),
+    }
+}
+
+pub fn detail_field_project(val: &str, lang: Lang) -> String {
+    format!("{}{val}", detail_key_project(lang))
 }
 
 pub fn detail_field_worktree(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Worktree: {val}"),
-        Lang::Zh => format!("工作树：  {val}"),
-    }
+    format!("{}{val}", detail_key_worktree(lang))
 }
 
 pub fn detail_field_branch(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Branch:   {val}"),
-        Lang::Zh => format!("分支：    {val}"),
-    }
+    format!("{}{val}", detail_key_branch(lang))
 }
 
 pub fn detail_field_managed(
@@ -616,75 +826,59 @@ pub fn detail_field_managed(
     target_wt: &str,
     lang: Lang,
 ) -> String {
-    let st = workspace_state_label(state, lang);
-    match lang {
-        Lang::En => format!("Managed:  {st} → {target_branch} ({target_wt})"),
-        Lang::Zh => format!("托管：    {st} → {target_branch} ({target_wt})"),
-    }
+    format!(
+        "{}{}",
+        detail_key_managed(lang),
+        detail_val_managed(state, target_branch, target_wt, lang)
+    )
 }
 
 pub fn detail_field_merged(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Merged:   {val}"),
-        Lang::Zh => format!("合并提交：{val}"),
-    }
+    format!("{}{val}", detail_key_merged(lang))
 }
 
 pub fn detail_field_leftover(wt: &ResidualWorktree, lang: Lang) -> String {
-    let lbl = worktree_status_label(wt, lang);
-    match lang {
-        Lang::En => format!("Leftover: {lbl} (press w to inspect)"),
-        Lang::Zh => format!("残留：    {lbl}（按 w 查看）"),
-    }
+    format!(
+        "{}{}",
+        detail_key_leftover(lang),
+        detail_val_leftover(wt, lang)
+    )
 }
 
 pub fn detail_field_resumed(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Resumed:  {val}"),
-        Lang::Zh => format!("续接自：  {val}"),
-    }
+    format!("{}{val}", detail_key_resumed(lang))
 }
 
 pub fn detail_field_heartbeat(rel: &str, raw: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Heartbeat: {rel} ({raw})"),
-        Lang::Zh => format!("心跳：    {rel}（{raw}）"),
-    }
+    format!(
+        "{}{}",
+        detail_key_heartbeat(lang),
+        detail_val_heartbeat(rel, raw, lang)
+    )
 }
 
 pub fn detail_field_lease(rel: &str, raw: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Lease:     {rel} (until {raw})"),
-        Lang::Zh => format!("租约：    {rel}（至 {raw}）"),
-    }
+    format!(
+        "{}{}",
+        detail_key_lease(lang),
+        detail_val_lease(rel, raw, lang)
+    )
 }
 
 pub fn detail_field_session(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Session:  {val}"),
-        Lang::Zh => format!("会话 ID： {val}"),
-    }
+    format!("{}{val}", detail_key_session(lang))
 }
 
 pub fn detail_field_agent(agent: &str, native: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Agent:    {agent} / {native}"),
-        Lang::Zh => format!("Agent：   {agent} / {native}"),
-    }
+    format!("{}{agent} / {native}", detail_key_agent(lang))
 }
 
 pub fn detail_field_started(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Started:  {val}"),
-        Lang::Zh => format!("开始时间：{val}"),
-    }
+    format!("{}{val}", detail_key_started(lang))
 }
 
 pub fn detail_field_finished(val: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Finished: {val}"),
-        Lang::Zh => format!("结束时间：{val}"),
-    }
+    format!("{}{val}", detail_key_finished(lang))
 }
 
 // --- Banners & Notices ---
@@ -978,6 +1172,7 @@ pub fn help_sections(global_mode: bool, motion: bool, lang: Lang) -> (HelpSectio
             if global_mode {
                 left.push(entry("[ / ] / 0-9", "Step / jump project"));
                 left.push(entry("p", "Fuzzy project picker"));
+                left.push(entry("b", "Toggle project sidebar"));
             }
             left.extend([
                 entry("/", "Filter by keyword"),
@@ -1026,6 +1221,7 @@ pub fn help_sections(global_mode: bool, motion: bool, lang: Lang) -> (HelpSectio
             if global_mode {
                 left.push(entry("[ / ] / 0-9", "切换 / 跳转项目"));
                 left.push(entry("p", "模糊搜索项目"));
+                left.push(entry("b", "折叠 / 展开项目栏"));
             }
             left.extend([
                 entry("/", "关键词筛选"),

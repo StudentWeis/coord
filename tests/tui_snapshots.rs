@@ -441,3 +441,255 @@ fn language_resolution_precedence_and_local_preferences_persistence() {
     assert_eq!(corrupt_prefs.language, None);
     assert!(corrupt_warn.is_some());
 }
+
+fn find_text_pos(screen: &str, needle: &str) -> Option<(usize, usize)> {
+    for (row, line) in screen.lines().enumerate() {
+        if let Some(byte_idx) = line.find(needle) {
+            let col = agent_coord::tui::app::text_width(&line[..byte_idx]);
+            return Some((row, col));
+        }
+    }
+    None
+}
+
+#[test]
+fn three_column_layout_sidebar_toggle_and_stable_stacked_height() {
+    let mut app = sample_app();
+
+    // 1. Ultra-wide (>= 150 cols) renders Projects, Sessions, and Details side-by-side on the same top row
+    let mut ultrawide = Terminal::new(TestBackend::new(160, 32)).unwrap();
+    ultrawide.draw(|f| view::draw(f, &mut app)).unwrap();
+    let uw_screen = buffer_text(&ultrawide);
+    let (proj_y, proj_x) = find_text_pos(&uw_screen, "Projects").expect("Projects pane");
+    let (sess_y, sess_x) = find_text_pos(&uw_screen, "Sessions · All").expect("Sessions pane");
+    let (det_y, det_x) = find_text_pos(&uw_screen, "Details").expect("Details pane");
+    assert_eq!(proj_y, sess_y);
+    assert_eq!(sess_y, det_y);
+    assert!(proj_x < sess_x && sess_x < det_x);
+    // Sidebar surfaces jump index, current marker, and residual worktree badge
+    assert!(uw_screen.contains("1 ● * alpha"));
+    assert!(uw_screen.contains("w1"));
+
+    // 2. Medium-wide (120 cols) stacks Sessions over Details with fixed height regardless of row count,
+    //    error banner, or inline filter editing
+    let mut med = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    let screen_one = buffer_text(&med);
+    let (det_y_one, _) = find_text_pos(&screen_one, "Details").expect("Details pane");
+
+    // Trigger both an action error and '/' filter editing simultaneously:
+    // Details must NOT jump, and the inline filter prompt must remain visible inside Sessions!
+    app.action_error = "Copy failed: clipboard unavailable".to_string();
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)));
+    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    let screen_filtered = buffer_text(&med);
+    let (det_y_filtered, _) = find_text_pos(&screen_filtered, "Details").expect("Details pane");
+    assert_eq!(
+        det_y_one, det_y_filtered,
+        "Details pane must not jump when session count drops to 0 or error+filter are active"
+    );
+    assert!(
+        screen_filtered.contains("/ zz_"),
+        "Inline filter input must not be masked by action_error"
+    );
+    assert!(screen_filtered.contains("Copy failed: clipboard unavailable"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 3. Pressing 'b' hides the sidebar, moves focus off Projects, and expands Sessions | Details side-by-side
+    app.focus = PaneFocus::Projects;
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)));
+    assert!(app.sidebar_collapsed);
+    assert_eq!(app.focus, PaneFocus::List);
+    med.draw(|f| view::draw(f, &mut app)).unwrap();
+    let screen_collapsed = buffer_text(&med);
+    let (c_sess_y, c_sess_x) =
+        find_text_pos(&screen_collapsed, "Sessions · All").expect("Sessions pane");
+    let (c_det_y, c_det_x) = find_text_pos(&screen_collapsed, "Details").expect("Details pane");
+    assert_eq!(
+        c_sess_y, c_det_y,
+        "Collapsing sidebar at 120 cols enables side-by-side panes"
+    );
+    assert!(c_sess_x < c_det_x);
+}
+
+#[test]
+fn aligned_session_columns_stateful_scroll_rich_details_and_unified_modals() {
+    let mut app = sample_app();
+
+    // Add a blocked session plus multi-line note so we verify column alignment, waiting/ungranted scope tags,
+    // and word-wrapped details with preserved newlines.
+    let state_a = "/repos/alpha/.agent-coordination".to_string();
+    let cache_entry = app.project_cache.get_mut(&state_a).unwrap();
+    cache_entry.sessions[0]["note"] =
+        json!("First paragraph line\nSecond paragraph with middleware");
+    cache_entry.sessions.push(json!({
+        "session_id": "20261127T120500-55667788",
+        "agent": "claude",
+        "agent_session_id": "conv-2",
+        "task": "Blocked database migration",
+        "status": "blocked",
+        "write_scopes": ["src/db"],
+        "held_scopes": [],
+        "worktree": "/repos/alpha",
+        "branch": "feat/db",
+        "started_at": "2026-11-27T12:00:00+00:00",
+        "updated_at": "2026-11-27T12:05:00+00:00",
+        "heartbeat_at": "2026-11-27T12:05:00+00:00",
+        "lease_expires_at": "2026-11-27T14:05:00+00:00",
+        "note": "",
+        "blocked_by": ["20261127T120000-11223344"],
+        "expired": false,
+        "project": "alpha",
+        "repo_root": "/repos/alpha",
+        "state_dir": state_a,
+    }));
+    // Also add 12 extra sessions to verify stateful scroll lookahead
+    for i in 0..12 {
+        cache_entry.sessions.push(json!({
+            "session_id": format!("20261127T1210{i:02}-aaaa{i:04}"),
+            "agent": "pi",
+            "task": format!("Background worker {i}"),
+            "status": "working",
+            "write_scopes": ["src/bg"],
+            "held_scopes": ["src/bg"],
+            "worktree": "/repos/alpha",
+            "branch": "main",
+            "started_at": "2026-11-27T12:10:00+00:00",
+            "heartbeat_at": "2026-11-27T12:10:00+00:00",
+            "lease_expires_at": "2026-11-27T14:10:00+00:00",
+            "expired": false,
+            "project": "alpha",
+            "repo_root": "/repos/alpha",
+            "state_dir": "/repos/alpha/.agent-coordination",
+        }));
+    }
+    cache_entry.history[0]["write_scopes"] = json!(["src/rate_limit", "src/unused"]);
+    cache_entry.history[0]["held_scopes"] = json!(["src/rate_limit"]);
+    cache_entry.corrupt.push(CorruptEntry {
+        location: Some("history".to_string()),
+        file: "2026-11-27/bad.json".to_string(),
+        error: "unexpected EOF".to_string(),
+        project: Some("alpha".to_string()),
+        repo_root: Some("/repos/alpha".to_string()),
+        state_dir: Some("/repos/alpha/.agent-coordination".to_string()),
+    });
+    app.apply_cached_view();
+    app.select(0);
+
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let screen = buffer_text(&term);
+
+    // 1. Blocked and working tasks align to the exact same start column
+    let (_, blocked_col) =
+        find_text_pos(&screen, "Blocked database migration").expect("blocked task");
+    let (_, working_col) =
+        find_text_pos(&screen, "Refactor authentication middleware").expect("working task");
+    assert_eq!(
+        blocked_col, working_col,
+        "Status column must have fixed width so task titles align vertically"
+    );
+
+    // 2. Details shows status summary, scope waiting tag, preserves newlines in notes,
+    //    and lays out Workspace & Timing side-by-side with Session Metadata on wide details
+    app.select(1); // select the working session with note & waiting scope
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let det_screen = buffer_text(&term);
+    assert!(det_screen.contains("token.rs (waiting)"));
+    assert!(det_screen.contains("First paragraph line"));
+    assert!(det_screen.contains("Second paragraph with middleware"));
+    let (ws_y, ws_x) = find_text_pos(&det_screen, "Workspace & Timing").expect("workspace heading");
+    let (meta_y, meta_x) =
+        find_text_pos(&det_screen, "Session Metadata").expect("metadata heading");
+    assert_eq!(
+        ws_y, meta_y,
+        "Wide Details should render Workspace & Metadata side-by-side"
+    );
+    assert!(ws_x < meta_x);
+    let (_, wt_val_col) = find_text_pos(&det_screen, "/repos/alpha").expect("worktree value");
+    let (_, br_col) = find_text_pos(&det_screen, "Branch:    main").expect("branch field");
+    let (_, hb_col) = find_text_pos(&det_screen, "Heartbeat: ").expect("heartbeat field");
+    assert_eq!(br_col, hb_col);
+    assert_eq!(wt_val_col, hb_col + 11);
+
+    // History Details tags ungranted scopes distinctly from previously held scopes
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let hist_screen = buffer_text(&term);
+    assert!(hist_screen.contains("unused (ungranted)"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
+
+    // 3. Stateful scroll preserves offset when stepping up within the visible viewport
+    for _ in 0..10 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        term.draw(|f| view::draw(f, &mut app)).unwrap();
+    }
+    let scroll_after_down = app.list_scroll;
+    assert!(scroll_after_down > 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    assert_eq!(
+        app.list_scroll, scroll_after_down,
+        "Moving up by 1 within the viewport should not immediately scroll the list"
+    );
+
+    // 4. English two-column Help fits all entries without truncating "History filter / load all"
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let help_screen = buffer_text(&term);
+    assert!(help_screen.contains("History filter / load all"));
+    assert!(help_screen.contains("Toggle project sidebar"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 5. All modals overlay dimmed background (header COORD stays rendered behind the modal)
+    //    and Corrupt modal supports mouse click selection
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
+    term.draw(|f| view::draw(f, &mut app)).unwrap();
+    let corrupt_screen = buffer_text(&term);
+    assert!(corrupt_screen.contains("COORD"));
+    assert!(corrupt_screen.contains("Corrupt Ledger Records (2)"));
+    let second_corrupt = app
+        .mouse_regions
+        .iter()
+        .find(|r| matches!(r.action, MouseAction::SelectCorrupt(1)))
+        .expect("corrupt modal mouse region for second item")
+        .clone();
+    assert!(app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: second_corrupt.x,
+        row: second_corrupt.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.corrupt_selected, 1);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    // 6. Narrow projects strip shows +N overflow when many projects do not fit
+    for i in 0..8 {
+        app.projects.push(ProjectSummary {
+            name: format!("long-project-name-{i}"),
+            repo_root: format!("/repos/long-project-name-{i}"),
+            state_dir: format!("/repos/long-project-name-{i}/.agent-coordination"),
+            pinned: false,
+            last_seen_at: String::new(),
+            sources: vec!["scan".to_string()],
+            exists: true,
+            active_count: 0,
+            working_count: 0,
+            blocked_count: 0,
+            expired_count: 0,
+            active_corrupt_count: 0,
+            history_corrupt_count: 0,
+            history_total: Some(0),
+            residual_worktree_count: 0,
+            error: String::new(),
+            is_current: None,
+        });
+    }
+    let mut narrow = Terminal::new(TestBackend::new(64, 20)).unwrap();
+    narrow.draw(|f| view::draw(f, &mut app)).unwrap();
+    let narrow_screen = buffer_text(&narrow);
+    assert!(narrow_screen.contains("Projects:"));
+    assert!(narrow_screen.contains("+"));
+}

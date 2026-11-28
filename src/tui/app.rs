@@ -13,7 +13,10 @@ use crate::registry::{
     save_language_preference, worktrees_dir,
 };
 use crate::store::{CorruptEntry, QuarantineReport, StateStore};
-use crate::time_util::{parse_time, relative_time_for};
+use crate::time_util::{
+    format_duration_for, format_time, local_day_and_time_for, parse_time, relative_time_for,
+    utc_now,
+};
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::Value;
@@ -30,6 +33,8 @@ pub const LOADING_DELAY: Duration = Duration::from_millis(200);
 pub const MESSAGE_DURATION: Duration = Duration::from_secs(3);
 pub const HIGHLIGHT_DURATION: Duration = Duration::from_millis(1200);
 pub const SIDEBAR_MIN_WIDTH: u16 = 96;
+pub const THREE_COL_MIN_WIDTH: u16 = 150;
+pub const SINGLE_TWO_COL_MIN_WIDTH: u16 = 110;
 pub const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,81 @@ impl StyledLine {
             style,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct StyledSpan {
+    pub text: String,
+    pub style: &'static str,
+}
+
+impl StyledSpan {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: "",
+        }
+    }
+
+    pub fn styled(text: impl Into<String>, style: &'static str) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetailLine {
+    pub spans: Vec<StyledSpan>,
+    pub hang_indent: usize,
+}
+
+impl DetailLine {
+    pub fn blank() -> Self {
+        Self {
+            spans: Vec::new(),
+            hang_indent: 0,
+        }
+    }
+
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![StyledSpan::plain(text)],
+            hang_indent: 0,
+        }
+    }
+
+    pub fn styled(text: impl Into<String>, style: &'static str) -> Self {
+        Self {
+            spans: vec![StyledSpan::styled(text, style)],
+            hang_indent: 0,
+        }
+    }
+
+    pub fn kv(key: &'static str, value: impl Into<String>, value_style: &'static str) -> Self {
+        Self {
+            spans: vec![
+                StyledSpan::styled(key, "muted"),
+                StyledSpan::styled(value, value_style),
+            ],
+            hang_indent: text_width(key),
+        }
+    }
+
+    pub fn spans(spans: Vec<StyledSpan>) -> Self {
+        Self {
+            spans,
+            hang_indent: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetailDocument {
+    pub main_lines: Vec<DetailLine>,
+    pub workspace_lines: Vec<DetailLine>,
+    pub metadata_lines: Vec<DetailLine>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +218,10 @@ pub enum MouseAction {
     SelectProject(Option<String>),
     PickerProject(Option<String>),
     SelectWorktree(usize),
+    SelectCorrupt(usize),
+    ScrollPicker,
+    ScrollWorktrees,
+    ScrollCorrupt,
     ScrollHelp,
     TriggerKey(KeyCode),
 }
@@ -179,12 +263,28 @@ pub struct ProjectListEntry {
     pub name: String,
     pub repo_root: String,
     pub pinned: bool,
+    pub is_current: bool,
     pub active_count: usize,
     pub blocked_count: usize,
     pub expired_count: usize,
     pub active_corrupt_count: usize,
     pub residual_worktree_count: usize,
     pub error: String,
+}
+
+pub fn adjust_scroll(offset: usize, selected: usize, total: usize, capacity: usize) -> usize {
+    if capacity == 0 || total <= capacity {
+        return 0;
+    }
+    let max_offset = total - capacity;
+    let mut next = offset.min(max_offset);
+    let margin = usize::from(capacity >= 5);
+    if selected < next.saturating_add(margin) {
+        next = selected.saturating_sub(margin);
+    } else if selected + margin >= next + capacity {
+        next = (selected + margin + 1).saturating_sub(capacity);
+    }
+    next.min(max_offset)
 }
 
 pub fn cell_width(ch: char) -> usize {
@@ -225,25 +325,191 @@ pub fn ellipsis(text: &str, max_width: usize) -> String {
     }
 }
 
-pub fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(2);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut used = 0usize;
-    for raw_ch in text.chars() {
-        let ch = if raw_ch.is_control() { ' ' } else { raw_ch };
-        let w = cell_width(ch);
-        if used + w > width && !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-            used = 0;
+    let cleaned: String = line
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if cleaned.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut used = 0usize;
+        let mut idx = start;
+        let mut last_break: Option<(usize, usize)> = None;
+        while idx < chars.len() {
+            let ch = chars[idx];
+            let w = cell_width(ch);
+            if used + w > width {
+                break;
+            }
+            used += w;
+            idx += 1;
+            if ch == ' ' {
+                if chars[start..idx - 1].iter().any(|&c| c != ' ') {
+                    last_break = Some((idx - 1, idx));
+                }
+            } else if w > 1 {
+                last_break = Some((idx, idx));
+            }
         }
-        current.push(ch);
-        used += w;
+        if idx == chars.len() {
+            out.push(chars[start..idx].iter().collect());
+            break;
+        }
+        if idx == start {
+            out.push(chars[start..start + 1].iter().collect());
+            start += 1;
+            continue;
+        }
+        if chars[idx] == ' ' {
+            out.push(chars[start..idx].iter().collect());
+            start = idx + 1;
+            while start < chars.len() && chars[start] == ' ' {
+                start += 1;
+            }
+        } else if let Some((end_pos, mut next_pos)) = last_break
+            && end_pos > start
+        {
+            out.push(chars[start..end_pos].iter().collect());
+            while next_pos < chars.len() && chars[next_pos] == ' ' {
+                next_pos += 1;
+            }
+            start = next_pos;
+        } else {
+            out.push(chars[start..idx].iter().collect());
+            start = idx;
+        }
     }
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
+    if out.is_empty() {
+        out.push(String::new());
     }
-    lines
+    out
+}
+
+pub fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        out.extend(wrap_single_line(trimmed, width));
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn wrap_detail_lines(lines: &[DetailLine], width: usize) -> Vec<Vec<StyledSpan>> {
+    let width = width.max(2);
+    let mut out = Vec::new();
+    for line in lines {
+        if line.spans.is_empty() {
+            out.push(Vec::new());
+            continue;
+        }
+        if line.hang_indent > 0 && line.spans.len() == 2 && width > line.hang_indent + 8 {
+            let key_span = &line.spans[0];
+            let val_span = &line.spans[1];
+            let val_w = width.saturating_sub(line.hang_indent);
+            let parts = wrap_lines(&val_span.text, val_w);
+            for (idx, part) in parts.into_iter().enumerate() {
+                if idx == 0 {
+                    out.push(vec![
+                        key_span.clone(),
+                        StyledSpan::styled(part, val_span.style),
+                    ]);
+                } else {
+                    out.push(vec![
+                        StyledSpan::plain(" ".repeat(line.hang_indent)),
+                        StyledSpan::styled(part, val_span.style),
+                    ]);
+                }
+            }
+            continue;
+        }
+        if line.spans.len() == 1 {
+            let span = &line.spans[0];
+            for part in wrap_lines(&span.text, width) {
+                out.push(vec![StyledSpan::styled(part, span.style)]);
+            }
+            continue;
+        }
+        let mut current: Vec<StyledSpan> = Vec::new();
+        let mut used = 0usize;
+        for span in &line.spans {
+            let span_w = text_width(&span.text);
+            if used + span_w <= width {
+                current.push(span.clone());
+                used += span_w;
+            } else {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    used = 0;
+                }
+                let trimmed = span.text.trim_start_matches(" · ").trim_start();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let tw = text_width(trimmed);
+                if tw <= width {
+                    current.push(StyledSpan::styled(trimmed.to_string(), span.style));
+                    used = tw;
+                } else {
+                    for part in wrap_lines(trimmed, width) {
+                        out.push(vec![StyledSpan::styled(part, span.style)]);
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
+
+pub fn wrap_detail_document(doc: &DetailDocument, width: usize) -> Vec<Vec<StyledSpan>> {
+    let width = width.max(2);
+    let mut out = wrap_detail_lines(&doc.main_lines, width);
+    if width >= 82 {
+        let left_w = (width.saturating_sub(3)) * 54 / 100;
+        let right_w = width.saturating_sub(left_w + 3);
+        let left_rows = wrap_detail_lines(&doc.workspace_lines, left_w);
+        let right_rows = wrap_detail_lines(&doc.metadata_lines, right_w);
+        out.push(Vec::new());
+        let total = left_rows.len().max(right_rows.len());
+        for idx in 0..total {
+            let mut row = Vec::new();
+            let mut left_used = 0usize;
+            if let Some(l_spans) = left_rows.get(idx) {
+                for sp in l_spans {
+                    left_used += text_width(&sp.text);
+                    row.push(sp.clone());
+                }
+            }
+            if left_used < left_w {
+                row.push(StyledSpan::plain(" ".repeat(left_w - left_used)));
+            }
+            row.push(StyledSpan::styled(" │ ", "border"));
+            if let Some(r_spans) = right_rows.get(idx) {
+                row.extend(r_spans.iter().cloned());
+            }
+            out.push(row);
+        }
+    } else {
+        out.push(Vec::new());
+        out.extend(wrap_detail_lines(&doc.workspace_lines, width));
+        out.push(Vec::new());
+        out.extend(wrap_detail_lines(&doc.metadata_lines, width));
+    }
+    out
 }
 
 fn str_val<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -333,6 +599,11 @@ pub fn scope_tree_for(
             {
                 label.push_str(i18n::scope_marker(ctx.lang));
             }
+            match annotation {
+                Some("waiting") => label.push_str(i18n::scope_waiting_tag(ctx.lang)),
+                Some("ungranted") => label.push_str(i18n::scope_ungranted_tag(ctx.lang)),
+                _ => {}
+            }
             let connector = if sole_root {
                 ""
             } else if is_last {
@@ -376,6 +647,328 @@ pub fn scope_tree_for(
         out: &mut lines,
     };
     render_node(&root, Vec::new(), String::new(), false, &mut ctx);
+    lines
+}
+
+fn format_local_timestamp(raw: &str, now: chrono::DateTime<chrono::Utc>, lang: Lang) -> String {
+    if raw.is_empty() {
+        return "-".to_string();
+    }
+    if parse_time(raw).is_ok() {
+        let (day, hh_mm) = local_day_and_time_for(raw, now, lang);
+        format!("{day} {hh_mm}")
+    } else {
+        raw.to_string()
+    }
+}
+
+pub fn build_detail_document_for(
+    record: &Value,
+    active_records: &[Value],
+    residual: Option<&ResidualWorktree>,
+    show_project: bool,
+    lang: Lang,
+) -> DetailDocument {
+    let now = utc_now();
+    let finished_at = str_val(record, "finished_at");
+    let finished = !finished_at.is_empty();
+    let status = {
+        let res = str_val(record, "result");
+        if !res.is_empty() {
+            res
+        } else {
+            str_val(record, "status")
+        }
+    };
+    let expired = !finished && record.get("expired").and_then(|v| v.as_bool()) == Some(true);
+    let status_icon = if expired {
+        '⊘'
+    } else {
+        match status {
+            "working" => '●',
+            "blocked" | "abandoned" => '⊘',
+            "completed" => '✓',
+            "superseded" => '↻',
+            _ => '·',
+        }
+    };
+    let status_style = if expired || status == "abandoned" {
+        "scope_pending"
+    } else if status == "superseded" {
+        "heading"
+    } else {
+        match status {
+            "working" => "working",
+            "blocked" => "blocked",
+            "completed" => "completed",
+            _ => "",
+        }
+    };
+    let status_text = format!(
+        "{status_icon} {}",
+        i18n::status_badge_text(status, expired, lang)
+    );
+    let agent = {
+        let a = str_val(record, "agent");
+        if a.is_empty() {
+            i18n::unknown_agent(lang)
+        } else {
+            a
+        }
+    };
+    let started_at = str_val(record, "started_at");
+    let now_str = format_time(now);
+    let duration = format_duration_for(
+        started_at,
+        if finished { finished_at } else { &now_str },
+        false,
+        lang,
+    );
+
+    let mut meta_spans = vec![
+        StyledSpan::styled(status_text, status_style),
+        StyledSpan::styled(" · ", "muted"),
+        StyledSpan::plain(agent),
+    ];
+    if !duration.is_empty() && duration != "-" {
+        meta_spans.push(StyledSpan::styled(" · ", "muted"));
+        meta_spans.push(StyledSpan::plain(duration));
+    }
+    if record.get("workspace").is_some() {
+        meta_spans.push(StyledSpan::styled(" · ", "muted"));
+        meta_spans.push(StyledSpan::styled(
+            i18n::detail_managed_badge(lang),
+            "heading",
+        ));
+    }
+    if show_project && !str_val(record, "project").is_empty() {
+        meta_spans.push(StyledSpan::styled(" · ", "muted"));
+        meta_spans.push(StyledSpan::styled(str_val(record, "project"), "heading"));
+    }
+
+    let mut main_lines = vec![
+        DetailLine::styled(str_val(record, "task"), "bold"),
+        DetailLine::spans(meta_spans),
+    ];
+
+    let blocked_by = vec_str_val(record, "blocked_by");
+    if !blocked_by.is_empty() {
+        let rec_state = str_val(record, "state_dir");
+        let mut names = BTreeMap::new();
+        for item in active_records {
+            if rec_state.is_empty() || str_val(item, "state_dir") == rec_state {
+                names.insert(
+                    str_val(item, "session_id").to_string(),
+                    str_val(item, "task").to_string(),
+                );
+            }
+        }
+        main_lines.push(DetailLine::blank());
+        main_lines.push(DetailLine::styled(
+            i18n::detail_heading_blocked_by(lang),
+            "heading",
+        ));
+        for id in blocked_by {
+            let task_name = names.get(&id).map(String::as_str).unwrap_or(&id);
+            let short_id = if id.len() > 8 {
+                &id[id.len() - 8..]
+            } else {
+                &id
+            };
+            main_lines.push(DetailLine::styled(
+                i18n::detail_waiting_on(task_name, short_id, lang),
+                "blocked",
+            ));
+        }
+    }
+
+    let note = str_val(record, "note");
+    if !note.is_empty() {
+        main_lines.push(DetailLine::blank());
+        main_lines.push(DetailLine::styled(
+            i18n::detail_heading_note(lang),
+            "heading",
+        ));
+        main_lines.push(DetailLine::plain(note));
+    }
+
+    let summary = str_val(record, "summary");
+    if !summary.is_empty() {
+        main_lines.push(DetailLine::blank());
+        main_lines.push(DetailLine::styled(
+            i18n::detail_heading_summary(lang),
+            "heading",
+        ));
+        main_lines.push(DetailLine::plain(summary));
+    }
+
+    let write_scopes = vec_str_val(record, "write_scopes");
+    let held_scopes = vec_str_val(record, "held_scopes");
+    main_lines.push(DetailLine::blank());
+    main_lines.push(DetailLine::styled(
+        i18n::detail_heading_scopes(lang),
+        "heading",
+    ));
+    if write_scopes.is_empty() {
+        main_lines.push(DetailLine::styled(i18n::detail_none(lang), "muted"));
+    } else {
+        let mut all_scopes: Vec<String> = write_scopes.clone();
+        for h in &held_scopes {
+            if !all_scopes.contains(h) {
+                all_scopes.push(h.clone());
+            }
+        }
+        all_scopes.sort();
+        let ignore_case = ignores_case(Path::new(str_val(record, "worktree")));
+        let mut labels = BTreeMap::new();
+        for s in &all_scopes {
+            let is_held = held_scopes
+                .iter()
+                .any(|h| scope_contains(h, s, ignore_case));
+            let tag = if finished {
+                if is_held {
+                    "previously held"
+                } else {
+                    "ungranted"
+                }
+            } else if is_held {
+                "held"
+            } else {
+                "waiting"
+            };
+            labels.insert(s.clone(), tag);
+        }
+        for item in scope_tree_for(&all_scopes, Some(&labels), lang) {
+            main_lines.push(DetailLine::styled(item.text, item.style));
+        }
+    }
+
+    let mut workspace_lines = vec![DetailLine::styled(
+        i18n::detail_heading_workspace(lang),
+        "heading",
+    )];
+    workspace_lines.push(DetailLine::kv(
+        i18n::detail_key_worktree(lang),
+        short_path(str_val(record, "worktree")),
+        "",
+    ));
+    let branch = str_val(record, "branch");
+    workspace_lines.push(DetailLine::kv(
+        i18n::detail_key_branch(lang),
+        if branch.is_empty() { "-" } else { branch },
+        "",
+    ));
+
+    if let Some(ws) = record.get("workspace") {
+        workspace_lines.push(DetailLine::kv(
+            i18n::detail_key_managed(lang),
+            i18n::detail_val_managed(
+                str_val(ws, "state"),
+                str_val(ws, "target_branch"),
+                &short_path(str_val(ws, "target_worktree")),
+                lang,
+            ),
+            "",
+        ));
+        let ic = str_val(ws, "integrated_commit");
+        if !ic.is_empty() {
+            workspace_lines.push(DetailLine::kv(i18n::detail_key_merged(lang), ic, ""));
+        }
+    }
+    if let Some(res_wt) = residual {
+        let wt_style = match res_wt.status.as_str() {
+            "reclaimable" => "completed",
+            "dirty" => "blocked",
+            _ => "scope_pending",
+        };
+        workspace_lines.push(DetailLine::kv(
+            i18n::detail_key_leftover(lang),
+            i18n::detail_val_leftover(res_wt, lang),
+            wt_style,
+        ));
+    }
+    let resumed_from = str_val(record, "resumed_from");
+    if !resumed_from.is_empty() {
+        workspace_lines.push(DetailLine::kv(
+            i18n::detail_key_resumed(lang),
+            resumed_from,
+            "",
+        ));
+    }
+    if !finished {
+        let hb = str_val(record, "heartbeat_at");
+        let exp = str_val(record, "lease_expires_at");
+        workspace_lines.push(DetailLine::kv(
+            i18n::detail_key_heartbeat(lang),
+            i18n::detail_val_heartbeat(
+                &relative_time_for(hb, false, lang),
+                &format_local_timestamp(hb, now, lang),
+                lang,
+            ),
+            "",
+        ));
+        workspace_lines.push(DetailLine::kv(
+            i18n::detail_key_lease(lang),
+            i18n::detail_val_lease(
+                &relative_time_for(exp, true, lang),
+                &format_local_timestamp(exp, now, lang),
+                lang,
+            ),
+            if expired { "blocked" } else { "" },
+        ));
+    }
+
+    let mut metadata_lines = vec![DetailLine::styled(
+        i18n::detail_heading_metadata(lang),
+        "heading",
+    )];
+    metadata_lines.push(DetailLine::kv(
+        i18n::detail_key_session(lang),
+        str_val(record, "session_id"),
+        "",
+    ));
+    let native = {
+        let n = str_val(record, "agent_session_id");
+        if n.is_empty() { "-" } else { n }
+    };
+    metadata_lines.push(DetailLine::kv(
+        i18n::detail_key_agent(lang),
+        format!("{agent} / {native}"),
+        "",
+    ));
+    metadata_lines.push(DetailLine::kv(
+        i18n::detail_key_started(lang),
+        format_local_timestamp(started_at, now, lang),
+        "",
+    ));
+    if finished {
+        metadata_lines.push(DetailLine::kv(
+            i18n::detail_key_finished(lang),
+            format_local_timestamp(finished_at, now, lang),
+            "",
+        ));
+    }
+
+    DetailDocument {
+        main_lines,
+        workspace_lines,
+        metadata_lines,
+    }
+}
+
+pub fn build_rich_detail_lines_for(
+    record: &Value,
+    active_records: &[Value],
+    residual: Option<&ResidualWorktree>,
+    show_project: bool,
+    lang: Lang,
+) -> Vec<DetailLine> {
+    let doc = build_detail_document_for(record, active_records, residual, show_project, lang);
+    let mut lines = doc.main_lines;
+    lines.push(DetailLine::blank());
+    lines.extend(doc.workspace_lines);
+    lines.push(DetailLine::blank());
+    lines.extend(doc.metadata_lines);
     lines
 }
 
@@ -666,11 +1259,14 @@ pub struct DashboardApp {
     pub project_cache: BTreeMap<String, CachedProjectData>,
     pub project_warnings: Vec<String>,
     pub last_sidebar_visible: bool,
+    pub sidebar_collapsed: bool,
     pub project_picker_open: bool,
     pub project_picker_query: String,
     pub project_picker_selected: usize,
+    pub picker_scroll: usize,
     pub worktrees_open: bool,
     pub worktrees_selected: usize,
+    pub worktrees_scroll: usize,
     pub worktrees_confirm: Option<WorktreeConfirmMode>,
     pub residual_worktrees: Vec<ResidualWorktree>,
     pub sessions: Vec<Value>,
@@ -690,6 +1286,7 @@ pub struct DashboardApp {
     pub stop_confirmed: bool,
     pub corrupt_open: bool,
     pub corrupt_selected: usize,
+    pub corrupt_scroll: usize,
     pub corrupt_confirm: Option<CorruptConfirmMode>,
     pub ignored_corrupt: BTreeSet<(String, String, String, String)>,
     pub action_error: String,
@@ -697,6 +1294,8 @@ pub struct DashboardApp {
     pub focus: PaneFocus,
     pub selected_id: Option<String>,
     pub selected_state_dir: Option<String>,
+    pub list_scroll: usize,
+    pub project_scroll: usize,
     pub detail_offset: usize,
     pub error: String,
     pub updated: String,
@@ -775,11 +1374,14 @@ impl DashboardApp {
             project_cache: BTreeMap::new(),
             project_warnings: Vec::new(),
             last_sidebar_visible: false,
+            sidebar_collapsed: false,
             project_picker_open: false,
             project_picker_query: String::new(),
             project_picker_selected: 0,
+            picker_scroll: 0,
             worktrees_open: false,
             worktrees_selected: 0,
+            worktrees_scroll: 0,
             worktrees_confirm: None,
             residual_worktrees: Vec::new(),
             sessions: Vec::new(),
@@ -799,6 +1401,7 @@ impl DashboardApp {
             stop_confirmed: false,
             corrupt_open: false,
             corrupt_selected: 0,
+            corrupt_scroll: 0,
             corrupt_confirm: None,
             ignored_corrupt: BTreeSet::new(),
             action_error: String::new(),
@@ -806,6 +1409,8 @@ impl DashboardApp {
             focus: PaneFocus::List,
             selected_id: None,
             selected_state_dir: None,
+            list_scroll: 0,
+            project_scroll: 0,
             detail_offset: 0,
             error: String::new(),
             updated: "pending".to_string(),
@@ -899,6 +1504,7 @@ impl DashboardApp {
             name: i18n::all_projects_label(self.lang).to_string(),
             repo_root: String::new(),
             pinned: false,
+            is_current: false,
             active_count: self.projects.iter().map(|p| p.active_count).sum(),
             blocked_count: self.projects.iter().map(|p| p.blocked_count).sum(),
             expired_count: self.projects.iter().map(|p| p.expired_count).sum(),
@@ -916,6 +1522,7 @@ impl DashboardApp {
                 name: p.name.clone(),
                 repo_root: p.repo_root.clone(),
                 pinned: p.pinned,
+                is_current: p.is_current == Some(true),
                 active_count: p.active_count,
                 blocked_count: p.blocked_count,
                 expired_count: p.expired_count,
@@ -951,11 +1558,14 @@ impl DashboardApp {
         self.selected_project_key = key;
         self.selected_id = None;
         self.selected_state_dir = None;
+        self.list_scroll = 0;
         self.detail_offset = 0;
         self.history_limit = 30;
         self.loading_more_history = false;
         self.corrupt_selected = 0;
+        self.corrupt_scroll = 0;
         self.worktrees_selected = 0;
+        self.worktrees_scroll = 0;
         self.worktrees_confirm = None;
         self.apply_cached_view();
         self.select(0);
@@ -1708,12 +2318,66 @@ impl DashboardApp {
                         self.project_picker_query.clear();
                         self.select_project(key);
                         self.focus = PaneFocus::List;
+                    } else if scroll != 0 {
+                        let len = self.picker_entries().len();
+                        if len > 0 {
+                            let next = (self.project_picker_selected as isize + scroll)
+                                .clamp(0, len as isize - 1)
+                                as usize;
+                            self.project_picker_selected = next;
+                        }
                     }
                     return true;
                 }
                 MouseAction::SelectWorktree(idx) => {
                     if click {
                         self.worktrees_selected = idx;
+                    } else if scroll != 0 && !self.residual_worktrees.is_empty() {
+                        let next = (self.worktrees_selected as isize + scroll)
+                            .clamp(0, self.residual_worktrees.len() as isize - 1)
+                            as usize;
+                        self.worktrees_selected = next;
+                    }
+                    return true;
+                }
+                MouseAction::SelectCorrupt(idx) => {
+                    if click {
+                        self.corrupt_selected = idx;
+                    } else if scroll != 0 && !self.corrupt.is_empty() {
+                        let next = (self.corrupt_selected as isize + scroll)
+                            .clamp(0, self.corrupt.len() as isize - 1)
+                            as usize;
+                        self.corrupt_selected = next;
+                    }
+                    return true;
+                }
+                MouseAction::ScrollPicker => {
+                    if scroll != 0 {
+                        let len = self.picker_entries().len();
+                        if len > 0 {
+                            let next = (self.project_picker_selected as isize + scroll)
+                                .clamp(0, len as isize - 1)
+                                as usize;
+                            self.project_picker_selected = next;
+                        }
+                    }
+                    return true;
+                }
+                MouseAction::ScrollWorktrees => {
+                    if scroll != 0 && !self.residual_worktrees.is_empty() {
+                        let next = (self.worktrees_selected as isize + scroll)
+                            .clamp(0, self.residual_worktrees.len() as isize - 1)
+                            as usize;
+                        self.worktrees_selected = next;
+                    }
+                    return true;
+                }
+                MouseAction::ScrollCorrupt => {
+                    if scroll != 0 && !self.corrupt.is_empty() {
+                        let next = (self.corrupt_selected as isize + scroll)
+                            .clamp(0, self.corrupt.len() as isize - 1)
+                            as usize;
+                        self.corrupt_selected = next;
                     }
                     return true;
                 }
@@ -1818,10 +2482,12 @@ impl DashboardApp {
                 KeyCode::Backspace => {
                     self.project_picker_query.pop();
                     self.project_picker_selected = 0;
+                    self.picker_scroll = 0;
                 }
                 KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
                     self.project_picker_query.push(ch);
                     self.project_picker_selected = 0;
+                    self.picker_scroll = 0;
                 }
                 _ => {}
             }
@@ -2179,11 +2845,19 @@ impl DashboardApp {
             KeyCode::Char('p') if self.global_mode => {
                 self.project_picker_open = true;
                 self.project_picker_query.clear();
+                self.picker_scroll = 0;
                 let entries = self.all_project_entries();
                 self.project_picker_selected = entries
                     .iter()
                     .position(|e| e.key == self.selected_project_key)
                     .unwrap_or(0);
+            }
+            KeyCode::Char('b') if self.global_mode => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                if self.sidebar_collapsed && self.focus == PaneFocus::Projects {
+                    self.focus = PaneFocus::List;
+                }
+                self.set_message(i18n::msg_sidebar_toggled(self.sidebar_collapsed, self.lang));
             }
             KeyCode::Char('[') if self.global_mode => self.step_project(-1),
             KeyCode::Char(']') if self.global_mode => self.step_project(1),
@@ -2314,6 +2988,7 @@ impl DashboardApp {
                     self.history_view = want_history;
                     self.selected_id = None;
                     self.selected_state_dir = None;
+                    self.list_scroll = 0;
                     self.detail_offset = 0;
                     if self.global_mode && self.selected_project_key.is_none() && want_history {
                         self.next_refresh = Instant::now();

@@ -1,10 +1,11 @@
-use crate::i18n;
+use crate::i18n::{self, Lang};
 use crate::path_util::short_path;
-use crate::time_util::{format_duration_for, local_day_and_time_for, utc_now};
+use crate::time_util::{format_duration_for, format_time, local_day_and_time_for, utc_now};
 use crate::tui::app::{
     CorruptConfirmMode, DashboardApp, HistoryFilter, MouseAction, MouseRegion, PaneFocus,
-    ProjectListEntry, SIDEBAR_MIN_WIDTH, SPINNER, StyledLine, WorktreeConfirmMode,
-    build_detail_lines_for, ellipsis, text_width, wrap_lines,
+    ProjectListEntry, SIDEBAR_MIN_WIDTH, SINGLE_TWO_COL_MIN_WIDTH, SPINNER, StyledSpan,
+    THREE_COL_MIN_WIDTH, WorktreeConfirmMode, adjust_scroll, build_detail_document_for, ellipsis,
+    text_width, wrap_detail_document, wrap_lines,
 };
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -16,7 +17,7 @@ fn style_for(name: &str, no_color: bool) -> Style {
     if no_color {
         return match name {
             "selected" => Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            "title" | "heading" | "blocked" | "scope_pending" => {
+            "title" | "heading" | "blocked" | "scope_pending" | "bold" => {
                 Style::default().add_modifier(Modifier::BOLD)
             }
             "muted" | "border" => Style::default().add_modifier(Modifier::DIM),
@@ -27,6 +28,7 @@ fn style_for(name: &str, no_color: bool) -> Style {
         "title" => Style::default()
             .fg(Color::Blue)
             .add_modifier(Modifier::BOLD),
+        "bold" => Style::default().add_modifier(Modifier::BOLD),
         "border" => Style::default().fg(Color::DarkGray),
         "heading" => Style::default()
             .fg(Color::Cyan)
@@ -46,17 +48,68 @@ fn style_for(name: &str, no_color: bool) -> Style {
     }
 }
 
-fn put_str(buf: &mut Buffer, y: u16, x: u16, text: &str, style: Style, max_span: u16) {
+#[allow(clippy::too_many_arguments)]
+fn push_mouse_region(
+    regions: &mut Vec<MouseRegion>,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    area_w: u16,
+    area_h: u16,
+    action: MouseAction,
+) {
+    if w == 0 || h == 0 || x >= area_w || y >= area_h {
+        return;
+    }
+    regions.push(MouseRegion {
+        x,
+        y,
+        right: (x.saturating_add(w)).min(area_w),
+        bottom: (y.saturating_add(h)).min(area_h),
+        action,
+    });
+}
+
+fn put_str(buf: &mut Buffer, y: u16, x: u16, text: &str, style: Style, max_span: u16) -> u16 {
     let area = buf.area;
     if y >= area.height || x >= area.width || max_span == 0 {
-        return;
+        return 0;
     }
     let available = (area.width.saturating_sub(x)).min(max_span) as usize;
     if available == 0 {
-        return;
+        return 0;
     }
     let clipped = ellipsis(text, available);
+    let drawn = text_width(&clipped) as u16;
     buf.set_string(x, y, clipped, style);
+    drawn
+}
+
+fn put_spans(
+    buf: &mut Buffer,
+    y: u16,
+    x: u16,
+    spans: &[StyledSpan],
+    max_span: u16,
+    no_color: bool,
+) -> u16 {
+    let mut cursor = x;
+    let mut remaining = max_span;
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let st = if span.style.is_empty() {
+            Style::default()
+        } else {
+            style_for(span.style, no_color)
+        };
+        let drawn = put_str(buf, y, cursor, &span.text, st, remaining);
+        cursor = cursor.saturating_add(drawn);
+        remaining = remaining.saturating_sub(drawn);
+    }
+    cursor.saturating_sub(x)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,7 +180,9 @@ fn draw_scrollbar(
         return;
     }
     let thumb = (size_usize * size_usize / total).max(1);
-    let start = (size_usize - thumb) * offset / (total - size_usize);
+    let max_offset = total - size_usize;
+    let clamped_offset = offset.min(max_offset);
+    let start = (size_usize - thumb) * clamped_offset / max_offset;
     let style = style_for("muted", no_color);
     for row in 0..size_usize {
         let ch = if (start..start + thumb).contains(&row) {
@@ -139,30 +194,81 @@ fn draw_scrollbar(
     }
 }
 
-fn project_badge(item: &ProjectListEntry) -> (String, &'static str) {
+fn project_badge_segments(item: &ProjectListEntry) -> Vec<(String, &'static str)> {
     let mut parts = Vec::new();
-    let mut color_key = "muted";
     if !item.error.is_empty() {
-        parts.push("!".to_string());
-        color_key = "blocked";
-    } else {
-        if item.active_count > 0 {
-            parts.push(item.active_count.to_string());
-            color_key = "working";
-        }
-        if item.blocked_count > 0 || item.expired_count > 0 {
-            parts.push("⊘".to_string());
-            color_key = "blocked";
-        }
-        if item.active_corrupt_count > 0 {
-            parts.push("⚠".to_string());
-            color_key = "blocked";
-        }
-        if parts.is_empty() {
-            parts.push("·".to_string());
-        }
+        parts.push(("!".to_string(), "blocked"));
+        return parts;
     }
-    (parts.join(" "), color_key)
+    if item.active_count > 0 {
+        parts.push((item.active_count.to_string(), "working"));
+    }
+    if item.blocked_count > 0 || item.expired_count > 0 {
+        parts.push(("⊘".to_string(), "blocked"));
+    }
+    if item.active_corrupt_count > 0 {
+        parts.push(("⚠".to_string(), "blocked"));
+    }
+    if item.residual_worktree_count > 0 {
+        parts.push((
+            format!("w{}", item.residual_worktree_count),
+            "scope_pending",
+        ));
+    }
+    if parts.is_empty() {
+        parts.push(("·".to_string(), "muted"));
+    }
+    parts
+}
+
+fn badge_segments_width(segs: &[(String, &'static str)]) -> u16 {
+    if segs.is_empty() {
+        return 0;
+    }
+    let text_sum: usize = segs.iter().map(|(t, _)| text_width(t)).sum();
+    (text_sum + segs.len().saturating_sub(1)) as u16
+}
+
+fn badge_segments_plain(segs: &[(String, &'static str)]) -> (String, &'static str) {
+    let text = segs
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let color = segs
+        .iter()
+        .find(|(_, c)| *c == "blocked")
+        .or_else(|| segs.iter().find(|(_, c)| *c == "working"))
+        .or_else(|| segs.iter().find(|(_, c)| *c == "scope_pending"))
+        .map(|(_, c)| *c)
+        .unwrap_or("muted");
+    (text, color)
+}
+
+fn draw_badge_segments(
+    buf: &mut Buffer,
+    y: u16,
+    x: u16,
+    segs: &[(String, &'static str)],
+    base_style: Style,
+    force_base: bool,
+    no_color: bool,
+) {
+    let mut cursor = x;
+    for (idx, (text, color_key)) in segs.iter().enumerate() {
+        if idx > 0 {
+            put_str(buf, y, cursor, " ", base_style, 1);
+            cursor = cursor.saturating_add(1);
+        }
+        let st = if force_base {
+            base_style
+        } else {
+            style_for(color_key, no_color).patch(base_style)
+        };
+        let w = text_width(text) as u16;
+        put_str(buf, y, cursor, text, st, w);
+        cursor = cursor.saturating_add(w);
+    }
 }
 
 fn dim_backdrop(buf: &mut Buffer, no_color: bool) {
@@ -187,6 +293,10 @@ fn clear_modal_rect(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, no_color: 
             buf[(col, row)].reset();
         }
     }
+}
+
+fn str_v<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,13 +350,16 @@ fn draw_help_entry(
         }
     }
     if let Some(ch) = entry.click_key {
-        mouse_regions.push(MouseRegion {
+        push_mouse_region(
+            mouse_regions,
             x,
-            y: row,
-            right: (x + col_w).min(area_w),
-            bottom: (row + 1).min(area_h),
-            action: MouseAction::TriggerKey(KeyCode::Char(ch)),
-        });
+            row,
+            col_w,
+            1,
+            area_w,
+            area_h,
+            MouseAction::TriggerKey(KeyCode::Char(ch)),
+        );
     }
 }
 
@@ -262,12 +375,13 @@ fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
     let (left_sec, right_sec) = i18n::help_sections(app.global_mode, app.motion, lang);
     let title = i18n::help_modal_title(lang);
     let mouse_note = i18n::help_mouse_note(lang);
-    let two_col = width >= 88 && height >= 16;
+    let rows_count = left_sec.entries.len().max(right_sec.entries.len());
+    let min_two_col_h = rows_count as u16 + 7;
+    let two_col = width >= 90 && height >= min_two_col_h;
 
     if two_col {
-        let rows_count = left_sec.entries.len().max(right_sec.entries.len());
-        let top_pad: u16 = if height >= 18 { 1 } else { 0 };
-        let box_w: u16 = (width.saturating_sub(4)).min(84);
+        let top_pad: u16 = if height >= min_two_col_h + 2 { 1 } else { 0 };
+        let box_w: u16 = (width.saturating_sub(4)).min(92);
         let box_h: u16 = (top_pad + 1 + rows_count as u16 + 4).min(height.saturating_sub(2));
         let x = (width - box_w) / 2;
         let top = (height - box_h) / 2;
@@ -288,7 +402,7 @@ fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
 
         let inner_x = x + 3;
         let inner_w = box_w.saturating_sub(6);
-        let left_w = (inner_w.saturating_sub(5)) * 53 / 100;
+        let left_w = (inner_w.saturating_sub(5)) * 54 / 100;
         let div_x = inner_x + left_w + 2;
         let right_x = div_x + 3;
         let right_w = (inner_x + inner_w).saturating_sub(right_x);
@@ -392,7 +506,7 @@ fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
     rows.push(HelpRow::Divider);
     rows.push(HelpRow::Note(mouse_note));
 
-    let box_w: u16 = (width.saturating_sub(2)).min(64);
+    let box_w: u16 = (width.saturating_sub(2)).min(68);
     let box_h: u16 = (height.saturating_sub(2)).min(rows.len() as u16 + 2);
     let x = (width - box_w) / 2;
     let top = (height - box_h) / 2;
@@ -413,13 +527,16 @@ fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
         i18n::help_footer_hint(scrollable, lang),
         no_color,
     );
-    app.mouse_regions.push(MouseRegion {
+    push_mouse_region(
+        &mut app.mouse_regions,
         x,
-        y: top,
-        right: (x + box_w).min(width),
-        bottom: (top + box_h).min(height),
-        action: MouseAction::ScrollHelp,
-    });
+        top,
+        box_w,
+        box_h,
+        width,
+        height,
+        MouseAction::ScrollHelp,
+    );
 
     let inner_x = x + 2;
     let inner_w = box_w.saturating_sub(4);
@@ -477,592 +594,829 @@ fn draw_help_overlay(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
     );
 }
 
-fn str_v<'a>(v: &'a Value, k: &str) -> &'a str {
-    v.get(k).and_then(|x| x.as_str()).unwrap_or("")
-}
-
-pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
-    let area = frame.area();
+fn draw_stop_modal(buf: &mut Buffer, app: &mut DashboardApp, target: &Value, no_color: bool) {
+    let area = buf.area;
     let width = area.width;
     let height = area.height;
-    let no_color = std::env::var_os("NO_COLOR").is_some();
     let lang = app.lang;
-    let buf = frame.buffer_mut();
+
+    dim_backdrop(buf, no_color);
     app.mouse_regions.clear();
 
-    macro_rules! push_region {
-        ($x:expr, $y:expr, $w:expr, $h:expr, $action:expr $(,)?) => {{
-            let rx = $x;
-            let ry = $y;
-            app.mouse_regions.push(MouseRegion {
-                x: rx,
-                y: ry,
-                right: (rx + $w).min(width),
-                bottom: (ry + $h).min(height),
-                action: $action,
-            });
-        }};
-    }
+    let proj = str_v(target, "project");
+    let show_proj = app.global_mode && !proj.is_empty();
+    let box_w = (width.saturating_sub(4)).min(76).max(36.min(width));
+    let inner_w = box_w.saturating_sub(4);
 
-    if height < 12 || width < 40 {
-        put_str(
-            buf,
-            0,
-            0,
-            i18n::min_size_title(lang),
-            Style::default(),
-            width,
-        );
-        put_str(
-            buf,
-            2,
-            0,
-            i18n::min_size_hint(lang),
-            style_for("muted", no_color),
-            width,
-        );
-        return;
+    let mut content_lines: Vec<(String, &'static str)> = Vec::new();
+    if show_proj {
+        content_lines.push((i18n::stop_modal_project(proj, lang), "heading"));
     }
-
-    if let Some(ref target) = app.stop_target.clone() {
-        let proj = str_v(target, "project");
-        let show_proj = app.global_mode && !proj.is_empty();
-        let box_h = if show_proj { 11 } else { 10 };
-        let box_w = (width.saturating_sub(2)).min(76);
-        let x = (width - box_w) / 2;
-        let top = (height.saturating_sub(box_h)) / 2;
-        draw_frame_box(
-            buf,
-            x,
-            top,
-            box_w,
-            box_h,
-            i18n::stop_modal_title(lang),
-            true,
-            false,
-            "",
-            no_color,
-        );
-        let mut lines = Vec::new();
-        if show_proj {
-            lines.push(i18n::stop_modal_project(proj, lang));
+    let mut wrapped_task = wrap_lines(str_v(target, "task"), inner_w as usize);
+    if wrapped_task.len() > 2 {
+        wrapped_task.truncate(2);
+        if let Some(last) = wrapped_task.last_mut() {
+            *last = ellipsis(&format!("{last}…"), inner_w as usize);
         }
-        lines.push(str_v(target, "task").to_string());
-        lines.push(str_v(target, "session_id").to_string());
-        lines.push(i18n::stop_modal_desc_1(lang).to_string());
-        lines.push(i18n::stop_modal_desc_2(lang).to_string());
-        lines.push(String::new());
-        lines.push(String::new());
-        lines.push(i18n::stop_modal_keys(lang).to_string());
-        for (idx, line) in lines.iter().enumerate() {
-            put_str(
-                buf,
-                top + 1 + idx as u16,
-                x + 2,
-                line,
-                Style::default(),
-                box_w - 4,
-            );
+    }
+    for line in wrapped_task {
+        content_lines.push((line, "bold"));
+    }
+    content_lines.push((str_v(target, "session_id").to_string(), "muted"));
+    content_lines.push((i18n::stop_modal_desc_1(lang).to_string(), ""));
+    content_lines.push((i18n::stop_modal_desc_2(lang).to_string(), "muted"));
+
+    // Borders (2) + content + blank spacer (1) + button row (1)
+    let box_h = (content_lines.len() as u16 + 4).min(height.saturating_sub(2).max(6));
+    let x = (width.saturating_sub(box_w)) / 2;
+    let top = (height.saturating_sub(box_h)) / 2;
+
+    clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+    draw_frame_box(
+        buf,
+        x,
+        top,
+        box_w,
+        box_h,
+        i18n::stop_modal_title(lang),
+        true,
+        true,
+        i18n::stop_modal_keys(lang),
+        no_color,
+    );
+
+    let btn_row = top + box_h - 2;
+    for (idx, (line, st_key)) in content_lines.iter().enumerate() {
+        let row = top + 1 + idx as u16;
+        if row + 1 >= btn_row {
+            break;
         }
-        let btn_row = top + if show_proj { 7 } else { 6 };
-        let cancel_lbl = i18n::stop_modal_cancel_btn(app.stop_confirmed, lang);
-        let confirm_lbl = i18n::stop_modal_confirm_btn(app.stop_confirmed, lang);
-        let cancel_w = text_width(cancel_lbl) as u16;
-        let confirm_w = text_width(confirm_lbl) as u16;
-        let confirm_x = x + 2 + cancel_w + 4;
-        put_str(
-            buf,
-            btn_row,
-            x + 2,
-            cancel_lbl,
-            style_for("muted", no_color),
-            cancel_w,
-        );
-        push_region!(
-            x + 2,
-            btn_row,
-            cancel_w,
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('n')),
-        );
-        put_str(
-            buf,
-            btn_row,
-            confirm_x,
-            confirm_lbl,
-            style_for("blocked", no_color),
-            confirm_w,
-        );
-        push_region!(
-            confirm_x,
-            btn_row,
-            confirm_w,
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('y')),
-        );
-        return;
+        let st = if st_key.is_empty() {
+            Style::default()
+        } else {
+            style_for(st_key, no_color)
+        };
+        put_str(buf, row, x + 2, line, st, inner_w);
     }
 
-    if app.project_picker_open {
-        let entries = app.picker_entries();
-        let box_w = (width.saturating_sub(2)).min(78);
-        let box_h = (height.saturating_sub(2)).min((entries.len() as u16 + 6).max(10));
-        let x = (width - box_w) / 2;
-        let top = (height - box_h) / 2;
-        draw_frame_box(
-            buf,
-            x,
-            top,
-            box_w,
-            box_h,
-            i18n::picker_modal_title(lang),
-            true,
-            true,
-            "",
-            no_color,
-        );
-        let inner_w = box_w - 4;
+    let cancel_lbl = i18n::stop_modal_cancel_btn(app.stop_confirmed, lang);
+    let confirm_lbl = i18n::stop_modal_confirm_btn(app.stop_confirmed, lang);
+    let cancel_w = text_width(cancel_lbl) as u16;
+    let confirm_w = text_width(confirm_lbl) as u16;
+    let confirm_x = x + 2 + cancel_w + 4;
+
+    let cancel_style = if !app.stop_confirmed {
+        style_for("selected", no_color)
+    } else {
+        style_for("muted", no_color)
+    };
+    let confirm_style = if app.stop_confirmed {
+        style_for("blocked", no_color).add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        style_for("blocked", no_color)
+    };
+
+    put_str(buf, btn_row, x + 2, cancel_lbl, cancel_style, cancel_w);
+    push_mouse_region(
+        &mut app.mouse_regions,
+        x + 2,
+        btn_row,
+        cancel_w,
+        1,
+        width,
+        height,
+        MouseAction::TriggerKey(KeyCode::Char('n')),
+    );
+    put_str(
+        buf,
+        btn_row,
+        confirm_x,
+        confirm_lbl,
+        confirm_style,
+        confirm_w,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        confirm_x,
+        btn_row,
+        confirm_w,
+        1,
+        width,
+        height,
+        MouseAction::TriggerKey(KeyCode::Char('y')),
+    );
+}
+
+fn draw_picker_modal(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
+    let area = buf.area;
+    let width = area.width;
+    let height = area.height;
+    let lang = app.lang;
+
+    dim_backdrop(buf, no_color);
+    app.mouse_regions.clear();
+
+    let entries = app.picker_entries();
+    let box_w = (width.saturating_sub(4)).min(80).max(36.min(width));
+    let box_h = (height.saturating_sub(2)).min((entries.len() as u16 + 5).max(9));
+    let x = (width.saturating_sub(box_w)) / 2;
+    let top = (height.saturating_sub(box_h)) / 2;
+
+    clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+    draw_frame_box(
+        buf,
+        x,
+        top,
+        box_w,
+        box_h,
+        i18n::picker_modal_title(lang),
+        true,
+        true,
+        i18n::picker_footer(lang),
+        no_color,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        x,
+        top,
+        box_w,
+        box_h,
+        width,
+        height,
+        MouseAction::ScrollPicker,
+    );
+
+    let inner_w = box_w.saturating_sub(4);
+    put_str(
+        buf,
+        top + 1,
+        x + 2,
+        &i18n::picker_search_line(&app.project_picker_query, lang),
+        style_for("title", no_color),
+        inner_w,
+    );
+    put_str(
+        buf,
+        top + 2,
+        x + 2,
+        &"─".repeat(inner_w as usize),
+        style_for("border", no_color),
+        inner_w,
+    );
+
+    let list_top = top + 3;
+    let capacity = (box_h.saturating_sub(4)).max(1) as usize;
+    let selected_idx = app
+        .project_picker_selected
+        .min(entries.len().saturating_sub(1));
+    app.picker_scroll = adjust_scroll(app.picker_scroll, selected_idx, entries.len(), capacity);
+
+    for (row_idx, item) in entries
+        .iter()
+        .skip(app.picker_scroll)
+        .take(capacity)
+        .enumerate()
+    {
+        let y = list_top + row_idx as u16;
+        let is_sel = app.picker_scroll + row_idx == selected_idx;
+        let badge_segs = project_badge_segments(item);
+        let right_w = badge_segments_width(&badge_segs);
+        let cur = if item.is_current { "● " } else { "" };
+        let pin = if item.pinned { "* " } else { "" };
+        let prefix = if is_sel { "› " } else { "  " };
+        let path_str = if !item.repo_root.is_empty() {
+            format!("  {}", short_path(&item.repo_root))
+        } else {
+            i18n::picker_projects_count(app.projects.len(), lang)
+        };
+        let left_label = format!("{prefix}{cur}{pin}{}", item.name);
+        let row_style = if is_sel {
+            style_for("selected", no_color)
+        } else {
+            Style::default()
+        };
         put_str(
             buf,
-            top + 1,
+            y,
             x + 2,
-            &i18n::picker_search_line(&app.project_picker_query, lang),
-            style_for("title", no_color),
+            &" ".repeat(inner_w as usize),
+            row_style,
             inner_w,
         );
-        let list_top = top + 3;
-        let capacity = (box_h.saturating_sub(5)).max(1) as usize;
-        let selected_idx = app
-            .project_picker_selected
-            .min(entries.len().saturating_sub(1));
-        let offset = (selected_idx + 1).saturating_sub(capacity);
-        for (row_idx, item) in entries.iter().skip(offset).take(capacity).enumerate() {
-            let y = list_top + row_idx as u16;
-            let is_sel = offset + row_idx == selected_idx;
-            let (badge, badge_color) = project_badge(item);
-            let wt_text = if item.residual_worktree_count > 0 {
-                format!(" wt:{}", item.residual_worktree_count)
+        let max_left = inner_w.saturating_sub(right_w + 1);
+        let used_left = put_str(buf, y, x + 2, &left_label, row_style, max_left);
+        let path_space = inner_w.saturating_sub(used_left + right_w + 1);
+        if path_space > 4 {
+            let ps = if is_sel {
+                row_style
             } else {
-                String::new()
+                style_for("muted", no_color)
             };
-            let pin = if item.pinned { "* " } else { "  " };
-            let prefix = if is_sel { "› " } else { "  " };
-            let right_meta = format!(" {badge}{wt_text}");
-            let path_str = if !item.repo_root.is_empty() {
-                format!("  {}", short_path(&item.repo_root))
-            } else {
-                i18n::picker_projects_count(app.projects.len(), lang)
-            };
-            let left_label = format!("{prefix}{pin}{}", item.name);
-            let row_style = if is_sel {
-                style_for("selected", no_color)
-            } else {
-                Style::default()
-            };
-            put_str(
+            put_str(buf, y, x + 2 + used_left, &path_str, ps, path_space);
+        }
+        if inner_w > right_w {
+            draw_badge_segments(
                 buf,
                 y,
+                x + 2 + inner_w - right_w,
+                &badge_segs,
+                row_style,
+                is_sel,
+                no_color,
+            );
+        }
+        push_mouse_region(
+            &mut app.mouse_regions,
+            x + 2,
+            y,
+            inner_w,
+            1,
+            width,
+            height,
+            MouseAction::PickerProject(item.key.clone()),
+        );
+    }
+
+    if entries.is_empty() {
+        put_str(
+            buf,
+            list_top,
+            x + 2,
+            i18n::picker_empty(lang),
+            style_for("muted", no_color),
+            inner_w,
+        );
+    }
+    draw_scrollbar(
+        buf,
+        x + box_w - 1,
+        list_top,
+        capacity as u16,
+        entries.len(),
+        app.picker_scroll,
+        no_color,
+    );
+}
+
+fn draw_worktrees_modal(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
+    let area = buf.area;
+    let width = area.width;
+    let height = area.height;
+    let lang = app.lang;
+
+    dim_backdrop(buf, no_color);
+    app.mouse_regions.clear();
+
+    let items = &app.residual_worktrees;
+    let box_w = (width.saturating_sub(4)).min(96).max(36.min(width));
+    let box_h = (height.saturating_sub(2)).min((items.len() as u16 * 2 + 5).max(9));
+    let x = (width.saturating_sub(box_w)) / 2;
+    let top = (height.saturating_sub(box_h)) / 2;
+
+    clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+    draw_frame_box(
+        buf,
+        x,
+        top,
+        box_w,
+        box_h,
+        &i18n::worktrees_modal_title(items.len(), lang),
+        true,
+        true,
+        i18n::worktrees_footer(lang),
+        no_color,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        x,
+        top,
+        box_w,
+        box_h,
+        width,
+        height,
+        MouseAction::ScrollWorktrees,
+    );
+
+    let inner_w = box_w.saturating_sub(4);
+    let list_rows = (box_h.saturating_sub(4)).max(1) as usize;
+    let per_item = if list_rows >= 4 { 2 } else { 1 };
+    let capacity = (list_rows / per_item).max(1);
+    let selected_idx = app.worktrees_selected.min(items.len().saturating_sub(1));
+    app.worktrees_scroll = adjust_scroll(app.worktrees_scroll, selected_idx, items.len(), capacity);
+
+    let mut row = top + 1;
+    let sep_y = top + box_h - 3;
+    for (i, item) in items
+        .iter()
+        .enumerate()
+        .skip(app.worktrees_scroll)
+        .take(capacity)
+    {
+        let is_sel = i == selected_idx;
+        let prefix = if is_sel { "› " } else { "  " };
+        let proj = if app.global_mode && app.selected_project_key.is_none() {
+            format!("[{}] ", item.project)
+        } else {
+            String::new()
+        };
+        let task_part = if !item.task.is_empty() {
+            format!(" · {}", item.task)
+        } else {
+            String::new()
+        };
+        let status_lbl = i18n::worktree_status_label(item, lang);
+        let title = format!("{prefix}{proj}{} ({status_lbl}){task_part}", item.branch);
+        let status_color = match item.status.as_str() {
+            "reclaimable" => "completed",
+            "dirty" => "blocked",
+            _ => "scope_pending",
+        };
+        let style = if is_sel {
+            style_for("selected", no_color)
+        } else {
+            style_for(status_color, no_color)
+        };
+        if is_sel {
+            put_str(
+                buf,
+                row,
                 x + 2,
                 &" ".repeat(inner_w as usize),
-                row_style,
+                style,
                 inner_w,
-            );
-            put_str(buf, y, x + 2, &left_label, row_style, inner_w);
-            let used_left = text_width(&ellipsis(&left_label, inner_w as usize)) as u16;
-            let right_w = text_width(&right_meta) as u16;
-            let path_space = inner_w.saturating_sub(used_left + right_w);
-            if path_space > 4 {
-                let ps = if is_sel {
-                    row_style
-                } else {
-                    style_for("muted", no_color)
-                };
-                put_str(buf, y, x + 2 + used_left, &path_str, ps, path_space);
-            }
-            if inner_w > right_w {
-                let bs = if is_sel {
-                    row_style
-                } else {
-                    style_for(badge_color, no_color)
-                };
-                put_str(buf, y, x + 2 + inner_w - right_w, &right_meta, bs, right_w);
-            }
-            push_region!(
-                x + 2,
-                y,
-                inner_w,
-                1,
-                MouseAction::PickerProject(item.key.clone()),
             );
         }
-        if entries.is_empty() {
+        put_str(buf, row, x + 2, &title, style, inner_w);
+        push_mouse_region(
+            &mut app.mouse_regions,
+            x + 2,
+            row,
+            inner_w,
+            per_item as u16,
+            width,
+            height,
+            MouseAction::SelectWorktree(i),
+        );
+        row += 1;
+        if per_item == 2 && row < sep_y {
+            let detail = item
+                .cleanup_command
+                .as_deref()
+                .map(|c| format!("    {c}"))
+                .unwrap_or_else(|| format!("    {}", short_path(&item.worktree)));
             put_str(
                 buf,
-                list_top,
-                x + 2,
-                i18n::picker_empty(lang),
-                style_for("muted", no_color),
-                inner_w,
-            );
-        }
-        put_str(
-            buf,
-            top + box_h - 2,
-            x + 2,
-            i18n::picker_footer(lang),
-            style_for("muted", no_color),
-            inner_w,
-        );
-        return;
-    }
-
-    if app.worktrees_open {
-        let items = &app.residual_worktrees;
-        let box_w = (width.saturating_sub(2)).min(96);
-        let box_h = (height.saturating_sub(2)).min((items.len() as u16 * 2 + 6).max(10));
-        let x = (width - box_w) / 2;
-        let top = (height - box_h) / 2;
-        draw_frame_box(
-            buf,
-            x,
-            top,
-            box_w,
-            box_h,
-            &i18n::worktrees_modal_title(items.len(), lang),
-            true,
-            true,
-            "",
-            no_color,
-        );
-        let inner_w = box_w - 4;
-        let list_rows = (box_h.saturating_sub(5)).max(1) as usize;
-        let per_item = if list_rows >= 4 { 2 } else { 1 };
-        let capacity = (list_rows / per_item).max(1);
-        let selected_idx = app.worktrees_selected.min(items.len().saturating_sub(1));
-        let offset = (selected_idx + 1).saturating_sub(capacity);
-        let mut row = top + 1;
-        for (i, item) in items.iter().enumerate().skip(offset).take(capacity) {
-            let is_sel = i == selected_idx;
-            let prefix = if is_sel { "› " } else { "  " };
-            let proj = if app.global_mode && app.selected_project_key.is_none() {
-                format!("[{}] ", item.project)
-            } else {
-                String::new()
-            };
-            let task_part = if !item.task.is_empty() {
-                format!(" · {}", item.task)
-            } else {
-                String::new()
-            };
-            let status_lbl = i18n::worktree_status_label(item, lang);
-            let title = format!("{prefix}{proj}{} ({status_lbl}){task_part}", item.branch);
-            let status_color = match item.status.as_str() {
-                "reclaimable" => "completed",
-                "dirty" => "blocked",
-                _ => "scope_pending",
-            };
-            let style = if is_sel {
-                style_for("selected", no_color)
-            } else {
-                style_for(status_color, no_color)
-            };
-            put_str(buf, row, x + 2, &title, style, inner_w);
-            push_region!(
-                x + 2,
                 row,
-                inner_w,
-                per_item as u16,
-                MouseAction::SelectWorktree(i),
-            );
-            row += 1;
-            if per_item == 2 && row < top + box_h - 3 {
-                let detail = item
-                    .cleanup_command
-                    .as_deref()
-                    .map(|c| format!("    {c}"))
-                    .unwrap_or_else(|| format!("    {}", short_path(&item.worktree)));
-                put_str(
-                    buf,
-                    row,
-                    x + 2,
-                    &detail,
-                    style_for("muted", no_color),
-                    inner_w,
-                );
-                row += 1;
-            }
-        }
-        if let Some(ref confirm) = app.worktrees_confirm {
-            let label = match confirm {
-                WorktreeConfirmMode::One(target) => target.branch.clone(),
-                WorktreeConfirmMode::All => {
-                    let count = items.iter().filter(|w| w.status == "reclaimable").count();
-                    i18n::worktrees_confirm_all_label(count, lang)
-                }
-            };
-            put_str(
-                buf,
-                top + box_h - 3,
                 x + 2,
-                &i18n::worktrees_confirm_prompt(&label, lang),
-                style_for("blocked", no_color).add_modifier(Modifier::BOLD),
-                inner_w,
-            );
-        } else {
-            let footer_msg = if !app.action_error.is_empty() {
-                (
-                    &app.action_error as &str,
-                    style_for("blocked", no_color).add_modifier(Modifier::BOLD),
-                )
-            } else if !app.action_message.is_empty() {
-                (&app.action_message as &str, style_for("muted", no_color))
-            } else {
-                (
-                    i18n::worktrees_safety_note(lang),
-                    style_for("muted", no_color),
-                )
-            };
-            put_str(
-                buf,
-                top + box_h - 3,
-                x + 2,
-                footer_msg.0,
-                footer_msg.1,
-                inner_w,
-            );
-        }
-        put_str(
-            buf,
-            top + box_h - 2,
-            x + 2,
-            i18n::worktrees_footer(lang),
-            style_for("muted", no_color),
-            inner_w,
-        );
-        return;
-    }
-
-    if app.corrupt_open {
-        let items = &app.corrupt;
-        let box_w = (width.saturating_sub(2)).min(92);
-        let box_h = (height.saturating_sub(2)).min((items.len() as u16 * 2 + 6).max(10));
-        let x = (width - box_w) / 2;
-        let top = (height - box_h) / 2;
-        draw_frame_box(
-            buf,
-            x,
-            top,
-            box_w,
-            box_h,
-            &i18n::corrupt_modal_title(items.len(), lang),
-            true,
-            true,
-            "",
-            no_color,
-        );
-        let inner_w = box_w - 4;
-        let list_rows = (box_h.saturating_sub(5)).max(1) as usize;
-        let per_item = if list_rows >= 4 { 2 } else { 1 };
-        let capacity = (list_rows / per_item).max(1);
-        let selected_idx = app.corrupt_selected.min(items.len().saturating_sub(1));
-        let offset = (selected_idx + 1).saturating_sub(capacity);
-        let mut row = top + 1;
-        for (i, item) in items.iter().enumerate().skip(offset).take(capacity) {
-            let is_history = item.location.as_deref() == Some("history");
-            let ignored = app
-                .ignored_corrupt
-                .contains(&DashboardApp::corrupt_key(item));
-            let is_sel = i == selected_idx;
-            let prefix = if is_sel { "› " } else { "  " };
-            let proj = if app.global_mode && app.selected_project_key.is_none() {
-                item.project
-                    .as_deref()
-                    .map(|p| format!("[{p}] "))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let badge = i18n::corrupt_loc_badge(is_history, lang);
-            let tag = if ignored {
-                i18n::corrupt_muted_tag(lang)
-            } else {
-                ""
-            };
-            let title_line = format!("{prefix}{proj}{badge} {}{tag}", item.file);
-            let style = if is_sel {
-                style_for("selected", no_color)
-            } else if ignored {
-                style_for("muted", no_color)
-            } else {
-                Style::default()
-            };
-            put_str(buf, row, x + 2, &title_line, style, inner_w);
-            row += 1;
-            if per_item == 2 && row < top + box_h - 3 {
-                put_str(
-                    buf,
-                    row,
-                    x + 2,
-                    &format!("    {}", item.error),
-                    style_for("muted", no_color),
-                    inner_w,
-                );
-                row += 1;
-            }
-        }
-        if let Some(ref confirm) = app.corrupt_confirm {
-            let label = match confirm {
-                CorruptConfirmMode::One(target) => target.file.clone(),
-                CorruptConfirmMode::All => i18n::corrupt_confirm_all_label(items.len(), lang),
-            };
-            put_str(
-                buf,
-                top + box_h - 3,
-                x + 2,
-                &i18n::corrupt_confirm_prompt(&label, lang),
-                style_for("blocked", no_color).add_modifier(Modifier::BOLD),
-                inner_w,
-            );
-        } else {
-            put_str(
-                buf,
-                top + box_h - 3,
-                x + 2,
-                i18n::corrupt_info_note(lang),
+                &detail,
                 style_for("muted", no_color),
                 inner_w,
             );
+            row += 1;
         }
+    }
+
+    put_str(
+        buf,
+        sep_y,
+        x + 2,
+        &"─".repeat(inner_w as usize),
+        style_for("border", no_color),
+        inner_w,
+    );
+    let note_y = top + box_h - 2;
+    if let Some(ref confirm) = app.worktrees_confirm {
+        let label = match confirm {
+            WorktreeConfirmMode::One(target) => target.branch.clone(),
+            WorktreeConfirmMode::All => {
+                let count = items.iter().filter(|w| w.status == "reclaimable").count();
+                i18n::worktrees_confirm_all_label(count, lang)
+            }
+        };
         put_str(
             buf,
-            top + box_h - 2,
+            note_y,
             x + 2,
-            i18n::corrupt_footer(lang),
+            &i18n::worktrees_confirm_prompt(&label, lang),
+            style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            inner_w,
+        );
+    } else {
+        let (msg, st) = if !app.action_error.is_empty() {
+            (
+                app.action_error.as_str(),
+                style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            )
+        } else if !app.action_message.is_empty() {
+            (app.action_message.as_str(), style_for("muted", no_color))
+        } else {
+            (
+                i18n::worktrees_safety_note(lang),
+                style_for("muted", no_color),
+            )
+        };
+        put_str(buf, note_y, x + 2, msg, st, inner_w);
+    }
+
+    draw_scrollbar(
+        buf,
+        x + box_w - 1,
+        top + 1,
+        list_rows as u16,
+        items.len(),
+        app.worktrees_scroll,
+        no_color,
+    );
+}
+
+fn draw_corrupt_modal(buf: &mut Buffer, app: &mut DashboardApp, no_color: bool) {
+    let area = buf.area;
+    let width = area.width;
+    let height = area.height;
+    let lang = app.lang;
+
+    dim_backdrop(buf, no_color);
+    app.mouse_regions.clear();
+
+    let items = &app.corrupt;
+    let box_w = (width.saturating_sub(4)).min(92).max(36.min(width));
+    let box_h = (height.saturating_sub(2)).min((items.len() as u16 * 2 + 5).max(9));
+    let x = (width.saturating_sub(box_w)) / 2;
+    let top = (height.saturating_sub(box_h)) / 2;
+
+    clear_modal_rect(buf, x, top, box_w, box_h, no_color);
+    draw_frame_box(
+        buf,
+        x,
+        top,
+        box_w,
+        box_h,
+        &i18n::corrupt_modal_title(items.len(), lang),
+        true,
+        true,
+        i18n::corrupt_footer(lang),
+        no_color,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        x,
+        top,
+        box_w,
+        box_h,
+        width,
+        height,
+        MouseAction::ScrollCorrupt,
+    );
+
+    let inner_w = box_w.saturating_sub(4);
+    let list_rows = (box_h.saturating_sub(4)).max(1) as usize;
+    let per_item = if list_rows >= 4 { 2 } else { 1 };
+    let capacity = (list_rows / per_item).max(1);
+    let selected_idx = app.corrupt_selected.min(items.len().saturating_sub(1));
+    app.corrupt_scroll = adjust_scroll(app.corrupt_scroll, selected_idx, items.len(), capacity);
+
+    let mut row = top + 1;
+    let sep_y = top + box_h - 3;
+    for (i, item) in items
+        .iter()
+        .enumerate()
+        .skip(app.corrupt_scroll)
+        .take(capacity)
+    {
+        let is_history = item.location.as_deref() == Some("history");
+        let ignored = app
+            .ignored_corrupt
+            .contains(&DashboardApp::corrupt_key(item));
+        let is_sel = i == selected_idx;
+        let prefix = if is_sel { "› " } else { "  " };
+        let proj = if app.global_mode && app.selected_project_key.is_none() {
+            item.project
+                .as_deref()
+                .map(|p| format!("[{p}] "))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let badge = i18n::corrupt_loc_badge(is_history, lang);
+        let tag = if ignored {
+            i18n::corrupt_muted_tag(lang)
+        } else {
+            ""
+        };
+        let title_line = format!("{prefix}{proj}{badge} {}{tag}", item.file);
+        let style = if is_sel {
+            style_for("selected", no_color)
+        } else if ignored {
+            style_for("muted", no_color)
+        } else {
+            Style::default()
+        };
+        if is_sel {
+            put_str(
+                buf,
+                row,
+                x + 2,
+                &" ".repeat(inner_w as usize),
+                style,
+                inner_w,
+            );
+        }
+        put_str(buf, row, x + 2, &title_line, style, inner_w);
+        push_mouse_region(
+            &mut app.mouse_regions,
+            x + 2,
+            row,
+            inner_w,
+            per_item as u16,
+            width,
+            height,
+            MouseAction::SelectCorrupt(i),
+        );
+        row += 1;
+        if per_item == 2 && row < sep_y {
+            put_str(
+                buf,
+                row,
+                x + 2,
+                &format!("    {}", item.error),
+                style_for("muted", no_color),
+                inner_w,
+            );
+            row += 1;
+        }
+    }
+
+    put_str(
+        buf,
+        sep_y,
+        x + 2,
+        &"─".repeat(inner_w as usize),
+        style_for("border", no_color),
+        inner_w,
+    );
+    let note_y = top + box_h - 2;
+    if let Some(ref confirm) = app.corrupt_confirm {
+        let label = match confirm {
+            CorruptConfirmMode::One(target) => target.file.clone(),
+            CorruptConfirmMode::All => i18n::corrupt_confirm_all_label(items.len(), lang),
+        };
+        put_str(
+            buf,
+            note_y,
+            x + 2,
+            &i18n::corrupt_confirm_prompt(&label, lang),
+            style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            inner_w,
+        );
+    } else {
+        put_str(
+            buf,
+            note_y,
+            x + 2,
+            i18n::corrupt_info_note(lang),
             style_for("muted", no_color),
             inner_w,
         );
-        return;
     }
 
-    // Header row
+    draw_scrollbar(
+        buf,
+        x + box_w - 1,
+        top + 1,
+        list_rows as u16,
+        items.len(),
+        app.corrupt_scroll,
+        no_color,
+    );
+}
+
+fn draw_header(buf: &mut Buffer, app: &mut DashboardApp, width: u16, height: u16, no_color: bool) {
+    let lang = app.lang;
     let quit_lbl = i18n::header_quit(lang);
     let help_lbl = i18n::header_help(lang);
     let quit_w = text_width(quit_lbl) as u16;
     let help_w = text_width(help_lbl) as u16;
     let quit_x = width.saturating_sub(quit_w + 1);
     let help_x = quit_x.saturating_sub(help_w + 2);
-    let controls_left = help_x;
 
     let busy = app.busy_label();
-    let status_text = if !busy.is_empty() {
-        busy.clone()
-    } else if width >= 100 {
-        i18n::header_updated(&app.updated, lang)
-    } else {
-        String::new()
-    };
-    let status_w: u16 = if status_text.is_empty() {
+    let busy_w = if busy.is_empty() {
         0
     } else {
-        (text_width(&status_text) as u16).min(20)
+        (text_width(&busy) as u16).min(18)
     };
-    let status_x = if status_w > 0 {
-        controls_left.saturating_sub(status_w + 2)
+    let busy_x = if busy_w > 0 {
+        help_x.saturating_sub(busy_w + 2)
     } else {
-        controls_left
+        help_x
     };
-    if status_w > 0 {
+    if busy_w > 0 {
         put_str(
             buf,
             0,
-            status_x,
-            &status_text,
-            style_for("muted", no_color),
-            status_w,
+            busy_x,
+            &busy,
+            style_for("heading", no_color),
+            busy_w,
         );
+    }
+
+    let left_limit = busy_x.saturating_sub(1);
+    let mut cursor_x: u16 = 1;
+
+    // Brand segment
+    let brand_w = put_str(
+        buf,
+        0,
+        cursor_x,
+        "COORD",
+        style_for("title", no_color),
+        left_limit.saturating_sub(cursor_x),
+    );
+    cursor_x = cursor_x.saturating_add(brand_w);
+    if width >= 80 && cursor_x < left_limit {
+        let ver = format!(" v{}", i18n::VERSION);
+        let vw = put_str(
+            buf,
+            0,
+            cursor_x,
+            &ver,
+            style_for("muted", no_color),
+            left_limit.saturating_sub(cursor_x),
+        );
+        cursor_x = cursor_x.saturating_add(vw);
+    }
+    if cursor_x < left_limit {
+        let sep_w = put_str(
+            buf,
+            0,
+            cursor_x,
+            " · ",
+            style_for("muted", no_color),
+            left_limit.saturating_sub(cursor_x),
+        );
+        cursor_x = cursor_x.saturating_add(sep_w);
     }
 
     let active_corrupt = app.visible_corrupt(Some("active"));
     let history_corrupt = app.visible_corrupt(Some("history"));
 
-    let history_loaded = app.history_records.len();
-    let history_badge = i18n::header_history_badge(history_loaded, app.history_total, lang);
-    let (tabs, active_tab_text, history_tab_text) = if app.history_view {
+    // Active tab
+    let active_tab_text = i18n::header_active_tab(app.sessions.len(), !app.history_view, lang);
+    let active_style = if !app.history_view {
+        style_for("title", no_color)
+    } else {
+        style_for("muted", no_color)
+    };
+    if cursor_x < left_limit {
+        let ax = cursor_x;
+        let aw = put_str(
+            buf,
+            0,
+            ax,
+            &active_tab_text,
+            active_style,
+            left_limit.saturating_sub(ax),
+        );
+        push_mouse_region(
+            &mut app.mouse_regions,
+            ax,
+            0,
+            aw,
+            1,
+            width,
+            height,
+            MouseAction::TriggerKey(KeyCode::Char('h')),
+        );
+        cursor_x = ax.saturating_add(aw).saturating_add(2);
+    }
+
+    // History tab
+    let history_badge =
+        i18n::header_history_badge(app.history_records.len(), app.history_total, lang);
+    let history_tab_text = if app.history_view {
         let mut parts = vec![history_badge];
         if let Some(tag) = i18n::header_history_filter_tag(app.history_filter, lang) {
             parts.push(tag.to_string());
         }
-        let h_tab = format!("[{}]", parts.join(" · "));
-        let a_tab = i18n::header_active_tab(app.sessions.len(), false, lang);
-        (format!(" {a_tab}   {h_tab}"), a_tab, h_tab)
+        format!("[{}]", parts.join(" · "))
     } else {
-        let h_tab = if !history_corrupt.is_empty() {
-            format!("{history_badge} ⚠{}", history_corrupt.len())
-        } else {
-            history_badge
-        };
-        let a_tab = i18n::header_active_tab(app.sessions.len(), true, lang);
-        (format!(" {a_tab}   {h_tab}"), a_tab, h_tab)
+        history_badge
     };
-    let wt_count = app.residual_worktrees.len();
-    let wt_label = if wt_count > 0 {
-        i18n::header_worktrees_label(wt_count, lang)
+    let history_style = if app.history_view {
+        style_for("title", no_color)
     } else {
-        String::new()
+        style_for("muted", no_color)
     };
-    let wt_pill = if wt_count > 0 {
-        format!("   {wt_label}")
-    } else {
-        String::new()
-    };
-    let brand_prefix = i18n::header_brand(width >= 80);
-    let header_left = format!("{brand_prefix}{tabs}{wt_pill}");
-    let left_limit = status_x.saturating_sub(1);
-    put_str(
-        buf,
-        0,
-        0,
-        &header_left,
-        style_for("title", no_color),
-        left_limit,
-    );
-
-    let tab_x = text_width(&brand_prefix) as u16 + 1;
-    let active_w = text_width(&active_tab_text) as u16;
-    if tab_x < left_limit {
-        push_region!(
-            tab_x,
+    if cursor_x < left_limit {
+        let hx = cursor_x;
+        let mut hw = put_str(
+            buf,
             0,
-            active_w.min(left_limit - tab_x),
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('h'))
+            hx,
+            &history_tab_text,
+            history_style,
+            left_limit.saturating_sub(hx),
         );
-    }
-    let history_x = tab_x + active_w + 3;
-    let history_w = text_width(&history_tab_text) as u16;
-    if history_x < left_limit {
-        push_region!(
-            history_x,
+        if !app.history_view && !history_corrupt.is_empty() && hx + hw + 2 < left_limit {
+            let warn_txt = format!(" ⚠{}", history_corrupt.len());
+            let ww = put_str(
+                buf,
+                0,
+                hx + hw,
+                &warn_txt,
+                style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+                left_limit.saturating_sub(hx + hw),
+            );
+            hw = hw.saturating_add(ww);
+        }
+        push_mouse_region(
+            &mut app.mouse_regions,
+            hx,
             0,
-            history_w.min(left_limit - history_x),
+            hw,
             1,
+            width,
+            height,
             MouseAction::TriggerKey(KeyCode::Char('l')),
         );
-    }
-    if wt_count > 0 {
-        let wt_x = history_x + history_w + 3;
-        let wt_w = text_width(&wt_label) as u16;
-        if wt_x < left_limit {
-            push_region!(
-                wt_x,
-                0,
-                wt_w.min(left_limit - wt_x),
-                1,
-                MouseAction::TriggerKey(KeyCode::Char('w'))
-            );
-        }
+        cursor_x = hx.saturating_add(hw).saturating_add(2);
     }
 
+    // Worktrees pill
+    let wt_count = app.residual_worktrees.len();
+    if wt_count > 0 && cursor_x < left_limit {
+        let wx = cursor_x;
+        let prefix_w = put_str(
+            buf,
+            0,
+            wx,
+            "w ",
+            style_for("muted", no_color),
+            left_limit.saturating_sub(wx),
+        );
+        let lbl = i18n::header_worktrees_label(wt_count, lang);
+        let lbl_w = put_str(
+            buf,
+            0,
+            wx + prefix_w,
+            &lbl,
+            style_for("scope_pending", no_color),
+            left_limit.saturating_sub(wx + prefix_w),
+        );
+        let total_w = prefix_w.saturating_add(lbl_w);
+        push_mouse_region(
+            &mut app.mouse_regions,
+            wx,
+            0,
+            total_w,
+            1,
+            width,
+            height,
+            MouseAction::TriggerKey(KeyCode::Char('w')),
+        );
+        cursor_x = wx.saturating_add(total_w).saturating_add(2);
+    }
+
+    // Corrupt pill (always accessible from header even when footer shows toast/error)
+    let corrupt_count = if !active_corrupt.is_empty() {
+        active_corrupt.len()
+    } else if app.history_view {
+        history_corrupt.len()
+    } else {
+        0
+    };
+    if corrupt_count > 0 && cursor_x + 4 < left_limit {
+        let cx = cursor_x;
+        let kw = put_str(
+            buf,
+            0,
+            cx,
+            "! ",
+            style_for("muted", no_color),
+            left_limit.saturating_sub(cx),
+        );
+        let cw = put_str(
+            buf,
+            0,
+            cx + kw,
+            &format!("⚠{corrupt_count}"),
+            style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            left_limit.saturating_sub(cx + kw),
+        );
+        push_mouse_region(
+            &mut app.mouse_regions,
+            cx,
+            0,
+            kw.saturating_add(cw),
+            1,
+            width,
+            height,
+            MouseAction::TriggerKey(KeyCode::Char('!')),
+        );
+    }
+
+    // Right controls (? Help, q Quit)
     put_str(
         buf,
         0,
@@ -1071,12 +1425,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         style_for("muted", no_color),
         help_w,
     );
-    push_region!(
+    push_mouse_region(
+        &mut app.mouse_regions,
         help_x,
         0,
         help_w,
         1,
-        MouseAction::TriggerKey(KeyCode::Char('?'))
+        width,
+        height,
+        MouseAction::TriggerKey(KeyCode::Char('?')),
     );
     put_str(
         buf,
@@ -1086,13 +1443,187 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         style_for("muted", no_color),
         quit_w,
     );
-    push_region!(
+    push_mouse_region(
+        &mut app.mouse_regions,
         quit_x,
         0,
         quit_w,
         1,
-        MouseAction::TriggerKey(KeyCode::Char('q'))
+        width,
+        height,
+        MouseAction::TriggerKey(KeyCode::Char('q')),
     );
+}
+
+fn draw_narrow_projects_strip(
+    buf: &mut Buffer,
+    app: &mut DashboardApp,
+    strip_y: u16,
+    width: u16,
+    height: u16,
+    no_color: bool,
+) {
+    let lang = app.lang;
+    let prefix = i18n::narrow_projects_prefix(lang);
+    put_str(
+        buf,
+        strip_y,
+        1,
+        prefix,
+        style_for("muted", no_color),
+        width.saturating_sub(2),
+    );
+    let mut cursor_x = 1 + text_width(prefix) as u16;
+    let switch_hint = i18n::narrow_projects_switch(lang);
+    let switch_w = text_width(switch_hint) as u16;
+    let switch_x = width.saturating_sub(switch_w + 1);
+    let max_strip_x = switch_x.saturating_sub(2);
+
+    let entries = app.all_project_entries();
+    let sel_idx = entries
+        .iter()
+        .position(|e| e.key == app.selected_project_key)
+        .unwrap_or(0);
+    let mut ordered = Vec::with_capacity(entries.len());
+    if !entries.is_empty() {
+        ordered.push(entries[0].clone());
+        if sel_idx > 0 {
+            ordered.push(entries[sel_idx].clone());
+        }
+        for (i, item) in entries.into_iter().enumerate() {
+            if i != 0 && i != sel_idx {
+                ordered.push(item);
+            }
+        }
+    }
+
+    let total_entries = ordered.len();
+    let mut rendered_count = 0usize;
+    for (idx, item) in ordered.into_iter().enumerate() {
+        let is_sel = item.key == app.selected_project_key;
+        let segs = project_badge_segments(&item);
+        let (badge, badge_color) = badge_segments_plain(&segs);
+        let badge_txt = if badge == "·" {
+            String::new()
+        } else {
+            format!(" {badge}")
+        };
+        let label = if is_sel {
+            format!("[{}{badge_txt}]", item.name)
+        } else {
+            format!("{}{badge_txt}", item.name)
+        };
+        let remaining_after = total_entries.saturating_sub(idx + 1);
+        let overflow_reserve = if remaining_after > 0 {
+            text_width(&format!(" +{remaining_after}")) as u16
+        } else {
+            0
+        };
+        let avail = max_strip_x.saturating_sub(cursor_x);
+        let pill_w = text_width(&label) as u16;
+        let pill_style = if is_sel {
+            style_for("selected", no_color)
+        } else if badge != "·" {
+            style_for(badge_color, no_color)
+        } else {
+            style_for("muted", no_color)
+        };
+
+        if pill_w + overflow_reserve > avail {
+            if is_sel && avail >= 5 {
+                let target_w = avail.saturating_sub(overflow_reserve).max(5);
+                let inner_max = target_w.saturating_sub(2) as usize;
+                let clipped = format!(
+                    "[{}]",
+                    ellipsis(&format!("{}{badge_txt}", item.name), inner_max)
+                );
+                let drawn = put_str(buf, strip_y, cursor_x, &clipped, pill_style, target_w);
+                push_mouse_region(
+                    &mut app.mouse_regions,
+                    cursor_x,
+                    strip_y,
+                    drawn,
+                    1,
+                    width,
+                    height,
+                    MouseAction::SelectProject(item.key),
+                );
+                cursor_x = cursor_x.saturating_add(drawn).saturating_add(2);
+                rendered_count += 1;
+                continue;
+            }
+            break;
+        }
+        put_str(buf, strip_y, cursor_x, &label, pill_style, pill_w);
+        push_mouse_region(
+            &mut app.mouse_regions,
+            cursor_x,
+            strip_y,
+            pill_w,
+            1,
+            width,
+            height,
+            MouseAction::SelectProject(item.key),
+        );
+        cursor_x = cursor_x.saturating_add(pill_w).saturating_add(2);
+        rendered_count += 1;
+    }
+
+    if rendered_count < total_entries && cursor_x < max_strip_x {
+        let hidden = total_entries - rendered_count;
+        let more_txt = format!("+{hidden}");
+        let mw = put_str(
+            buf,
+            strip_y,
+            cursor_x,
+            &more_txt,
+            style_for("muted", no_color),
+            max_strip_x.saturating_sub(cursor_x),
+        );
+        push_mouse_region(
+            &mut app.mouse_regions,
+            cursor_x,
+            strip_y,
+            mw,
+            1,
+            width,
+            height,
+            MouseAction::TriggerKey(KeyCode::Char('p')),
+        );
+    }
+
+    put_str(
+        buf,
+        strip_y,
+        switch_x,
+        switch_hint,
+        style_for("muted", no_color),
+        switch_w,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        switch_x,
+        strip_y,
+        switch_w,
+        1,
+        width,
+        height,
+        MouseAction::TriggerKey(KeyCode::Char('p')),
+    );
+}
+
+fn draw_footer(
+    buf: &mut Buffer,
+    app: &mut DashboardApp,
+    footer_y: u16,
+    width: u16,
+    height: u16,
+    show_sidebar: bool,
+    no_color: bool,
+) {
+    let lang = app.lang;
+    let active_corrupt = app.visible_corrupt(Some("active"));
+    let history_corrupt = app.visible_corrupt(Some("history"));
 
     let error_warning = if !app.error.is_empty() && app.loaded {
         i18n::notice_refresh_error(&app.updated, &app.error, lang)
@@ -1110,288 +1641,283 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         String::new()
     };
 
-    let filter_notice = if app.filter_editing {
-        i18n::notice_filter_editing(&app.filter_text, lang)
-    } else if !app.filter_text.is_empty() {
-        i18n::notice_filter_active(&app.filter_text, lang)
-    } else {
-        String::new()
-    };
-
-    let inline_x = text_width(&header_left) as u16 + 3;
-    let right_limit = status_x.saturating_sub(2);
-    let mut inline_shown = false;
-    if !app.action_message.is_empty() && error_warning.is_empty() && !app.filter_editing {
-        let cand = format!("· {}", app.action_message);
-        let space = right_limit.saturating_sub(inline_x);
-        if space as usize >= text_width(&cand).min(18) {
-            put_str(buf, 0, inline_x, &cand, style_for("muted", no_color), space);
-            inline_shown = true;
-        }
-    }
-
-    let (notice, notice_style) = if !error_warning.is_empty() {
+    let (left_text, left_style, click_action) = if !error_warning.is_empty() {
         (
             error_warning,
             style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            None,
         )
-    } else if app.filter_editing {
-        (filter_notice, style_for("title", no_color))
-    } else if !app.action_message.is_empty() && !inline_shown {
-        (app.action_message.clone(), style_for("muted", no_color))
+    } else if !app.action_message.is_empty() {
+        let st = if app.action_message.starts_with('✓') {
+            style_for("completed", no_color)
+        } else {
+            style_for("heading", no_color)
+        };
+        (app.action_message.clone(), st, None)
     } else if !corrupt_warning.is_empty() {
         (
             corrupt_warning,
             style_for("blocked", no_color).add_modifier(Modifier::BOLD),
+            Some(MouseAction::TriggerKey(KeyCode::Char('!'))),
         )
-    } else if !filter_notice.is_empty() {
-        (filter_notice, style_for("muted", no_color))
     } else if let Some(first_warn) = app
         .project_warnings
         .first()
         .or_else(|| app.startup_warnings.first())
     {
-        (first_warn.clone(), style_for("scope_pending", no_color))
+        (
+            first_warn.clone(),
+            style_for("scope_pending", no_color),
+            None,
+        )
     } else {
-        (String::new(), Style::default())
+        (
+            i18n::footer_hints(
+                app.focus,
+                app.global_mode,
+                show_sidebar,
+                app.history_view,
+                app.terminal_available,
+                lang,
+            )
+            .to_string(),
+            style_for("muted", no_color),
+            None,
+        )
     };
 
-    let show_sidebar = app.global_mode && width >= SIDEBAR_MIN_WIDTH;
-    app.last_sidebar_visible = show_sidebar;
-    if !show_sidebar && app.focus == PaneFocus::Projects {
-        app.focus = PaneFocus::List;
-    }
-
-    let mut header_y: u16 = 1;
-    if app.global_mode && !show_sidebar {
-        let strip_y = header_y;
-        let prefix = i18n::narrow_projects_prefix(lang);
-        put_str(
-            buf,
-            strip_y,
-            1,
-            prefix,
-            style_for("muted", no_color),
-            width.saturating_sub(2),
-        );
-        let mut cursor_x = 1 + text_width(prefix) as u16;
-        let switch_hint = i18n::narrow_projects_switch(lang);
-        let switch_w = text_width(switch_hint) as u16;
-        let max_strip_x = width.saturating_sub(switch_w + 3);
-        let entries = app.all_project_entries();
-        let sel_idx = entries
-            .iter()
-            .position(|e| e.key == app.selected_project_key)
-            .unwrap_or(0);
-        let mut ordered = entries.clone();
-        if sel_idx >= 3 {
-            ordered = vec![entries[0].clone(), entries[sel_idx].clone()];
-            for (i, item) in entries.into_iter().enumerate() {
-                if i != 0 && i != sel_idx {
-                    ordered.push(item);
-                }
-            }
-        }
-        for item in ordered {
-            let is_sel = item.key == app.selected_project_key;
-            let (badge, badge_color) = project_badge(&item);
-            let badge_txt = if badge == "·" {
-                String::new()
-            } else {
-                format!(" {badge}")
-            };
-            let label = if is_sel {
-                format!("[{}{badge_txt}]", item.name)
-            } else {
-                format!("{}{badge_txt}", item.name)
-            };
-            let pill_w = text_width(&label) as u16;
-            if cursor_x + pill_w > max_strip_x {
-                break;
-            }
-            let pill_style = if is_sel {
-                style_for("selected", no_color)
-            } else if badge != "·" {
-                style_for(badge_color, no_color)
-            } else {
-                style_for("muted", no_color)
-            };
-            put_str(buf, strip_y, cursor_x, &label, pill_style, pill_w);
-            push_region!(
-                cursor_x,
-                strip_y,
-                pill_w,
-                1,
-                MouseAction::SelectProject(item.key),
-            );
-            cursor_x += pill_w + 2;
-        }
-        put_str(
-            buf,
-            strip_y,
-            width - switch_w - 2,
-            switch_hint,
-            style_for("muted", no_color),
-            switch_w,
-        );
-        push_region!(
-            width - switch_w - 2,
-            strip_y,
-            switch_w,
-            1,
-            MouseAction::TriggerKey(KeyCode::Char('p')),
-        );
-        header_y += 1;
-    }
-
-    if !notice.is_empty() {
-        put_str(buf, header_y, 0, &notice, notice_style, width);
-        header_y += 1;
-    }
-
-    let body_h = height.saturating_sub(header_y);
-    let project_w: u16 = if show_sidebar {
-        (width / 5).clamp(22, 32)
+    let updated_txt = i18n::header_updated(&app.updated, lang);
+    let updated_w = text_width(&updated_txt) as u16;
+    let show_updated = width >= 64 && width.saturating_sub(updated_w + 4) >= 30;
+    let left_avail = if show_updated {
+        width.saturating_sub(updated_w + 4)
     } else {
+        width.saturating_sub(2)
+    };
+
+    let drawn_w = put_str(buf, footer_y, 1, &left_text, left_style, left_avail);
+    if let Some(action) = click_action {
+        push_mouse_region(
+            &mut app.mouse_regions,
+            1,
+            footer_y,
+            drawn_w,
+            1,
+            width,
+            height,
+            action,
+        );
+    }
+    if show_updated {
+        let ux = width.saturating_sub(updated_w + 1);
+        put_str(
+            buf,
+            footer_y,
+            ux,
+            &updated_txt,
+            style_for("muted", no_color),
+            updated_w,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sidebar(
+    buf: &mut Buffer,
+    app: &mut DashboardApp,
+    body_y: u16,
+    project_w: u16,
+    body_h: u16,
+    width: u16,
+    height: u16,
+    no_color: bool,
+) {
+    let lang = app.lang;
+    let proj_entries = app.all_project_entries();
+    let proj_cap = (body_h.saturating_sub(2)).max(1) as usize;
+    let sel_proj_idx = proj_entries
+        .iter()
+        .position(|e| e.key == app.selected_project_key)
+        .unwrap_or(0);
+    let mut proj_rows: Vec<Option<(usize, ProjectListEntry)>> =
+        vec![Some((0, proj_entries[0].clone()))];
+    if proj_entries.len() > 1 {
+        proj_rows.push(None);
+        for (idx, e) in proj_entries.into_iter().enumerate().skip(1) {
+            proj_rows.push(Some((idx, e)));
+        }
+    }
+    let sel_proj_row = if sel_proj_idx == 0 {
         0
+    } else {
+        sel_proj_idx + 1
     };
-    let list_x: u16 = if show_sidebar { project_w + 1 } else { 0 };
+    app.project_scroll = adjust_scroll(app.project_scroll, sel_proj_row, proj_rows.len(), proj_cap);
 
-    if show_sidebar {
-        let proj_entries = app.all_project_entries();
-        let proj_cap = (body_h.saturating_sub(2)).max(1) as usize;
-        let sel_proj_idx = proj_entries
-            .iter()
-            .position(|e| e.key == app.selected_project_key)
-            .unwrap_or(0);
-        let mut proj_rows: Vec<Option<ProjectListEntry>> = vec![Some(proj_entries[0].clone())];
-        if proj_entries.len() > 1 {
-            proj_rows.push(None);
-            for e in proj_entries.into_iter().skip(1) {
-                proj_rows.push(Some(e));
-            }
-        }
-        let sel_proj_row = if sel_proj_idx == 0 {
-            0
-        } else {
-            sel_proj_idx + 1
+    draw_frame_box(
+        buf,
+        0,
+        body_y,
+        project_w,
+        body_h,
+        i18n::pane_projects_title(lang),
+        app.focus == PaneFocus::Projects,
+        true,
+        "",
+        no_color,
+    );
+    push_mouse_region(
+        &mut app.mouse_regions,
+        0,
+        body_y,
+        project_w,
+        body_h,
+        width,
+        height,
+        MouseAction::FocusPane(PaneFocus::Projects),
+    );
+
+    let proj_inner = project_w.saturating_sub(2);
+    for (row_idx, maybe_item) in proj_rows
+        .iter()
+        .skip(app.project_scroll)
+        .take(proj_cap)
+        .enumerate()
+    {
+        let y = body_y + 1 + row_idx as u16;
+        let Some((entry_idx, item)) = maybe_item else {
+            put_str(
+                buf,
+                y,
+                2,
+                &"─".repeat(proj_inner.saturating_sub(2) as usize),
+                style_for("border", no_color),
+                proj_inner.saturating_sub(2),
+            );
+            continue;
         };
-        let proj_offset = (sel_proj_row + 1).saturating_sub(proj_cap);
-        draw_frame_box(
-            buf,
-            0,
-            header_y,
-            project_w,
-            body_h,
-            i18n::pane_projects_title(lang),
-            app.focus == PaneFocus::Projects,
-            true,
-            i18n::pane_projects_hint(lang),
-            no_color,
+        let is_sel = item.key == app.selected_project_key;
+        let active_sel = is_sel && app.focus == PaneFocus::Projects;
+        let row_style = if active_sel {
+            style_for("selected", no_color)
+        } else if is_sel {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let bg_line = format!(
+            "{}{}",
+            if is_sel { "›" } else { " " },
+            " ".repeat(proj_inner.saturating_sub(1) as usize)
         );
-        push_region!(
-            0,
-            header_y,
-            project_w,
-            body_h,
-            MouseAction::FocusPane(PaneFocus::Projects),
-        );
-        let proj_inner = project_w.saturating_sub(2);
-        for (row_idx, maybe_item) in proj_rows
-            .iter()
-            .skip(proj_offset)
-            .take(proj_cap)
-            .enumerate()
-        {
-            let y = header_y + 1 + row_idx as u16;
-            let Some(item) = maybe_item else {
-                put_str(
-                    buf,
-                    y,
-                    2,
-                    &"─".repeat(proj_inner.saturating_sub(2) as usize),
-                    style_for("border", no_color),
-                    proj_inner.saturating_sub(2),
-                );
-                continue;
-            };
-            let is_sel = item.key == app.selected_project_key;
-            let active_sel = is_sel && app.focus == PaneFocus::Projects;
-            let row_style = if active_sel {
-                style_for("selected", no_color)
-            } else if is_sel {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let bg_line = format!(
-                "{}{}",
-                if is_sel { "›" } else { " " },
-                " ".repeat(proj_inner.saturating_sub(1) as usize)
-            );
-            put_str(buf, y, 1, &bg_line, row_style, proj_inner);
-            let (badge, badge_color) = project_badge(item);
-            let badge_w = text_width(&badge) as u16;
-            let pin = if item.pinned { "* " } else { "" };
-            let name_x: u16 = 3;
-            let name_space = project_w.saturating_sub(name_x + badge_w + 3).max(1);
-            let name_style = if is_sel {
-                row_style
-            } else if item.active_count > 0 || item.pinned || item.key.is_none() {
-                Style::default()
-            } else {
-                style_for("muted", no_color)
-            };
-            put_str(
-                buf,
-                y,
-                name_x,
-                &format!("{pin}{}", item.name),
-                name_style,
-                name_space,
-            );
-            let badge_style = if active_sel {
+        put_str(buf, y, 1, &bg_line, row_style, proj_inner);
+
+        // Numeric jump hint (0..=9)
+        let mut name_x: u16 = 2;
+        if *entry_idx <= 9 {
+            let idx_style = if active_sel {
                 row_style
             } else {
-                style_for(badge_color, no_color).patch(row_style)
+                style_for("muted", no_color).patch(row_style)
             };
-            put_str(
-                buf,
-                y,
-                project_w.saturating_sub(badge_w + 2),
-                &badge,
-                badge_style,
-                badge_w,
-            );
-            push_region!(
-                1,
-                y,
-                proj_inner,
-                1,
-                MouseAction::SelectProject(item.key.clone()),
-            );
+            put_str(buf, y, name_x, &entry_idx.to_string(), idx_style, 1);
         }
-        draw_scrollbar(
+        name_x += 2;
+
+        let badge_segs = project_badge_segments(item);
+        let badge_w = badge_segments_width(&badge_segs);
+        let badge_x = project_w.saturating_sub(badge_w + 2);
+        let max_name_end = badge_x.saturating_sub(1);
+
+        if item.is_current && name_x + 2 < max_name_end {
+            let cur_style = if active_sel {
+                row_style
+            } else {
+                style_for("heading", no_color).patch(row_style)
+            };
+            put_str(buf, y, name_x, "● ", cur_style, 2);
+            name_x += 2;
+        }
+        if item.pinned && name_x + 2 < max_name_end {
+            let pin_style = if active_sel {
+                row_style
+            } else {
+                style_for("scope_pending", no_color).patch(row_style)
+            };
+            put_str(buf, y, name_x, "* ", pin_style, 2);
+            name_x += 2;
+        }
+
+        let name_space = max_name_end.saturating_sub(name_x).max(1);
+        let name_style = if is_sel {
+            row_style
+        } else if item.active_count > 0
+            || item.pinned
+            || item.is_current
+            || item.residual_worktree_count > 0
+            || item.key.is_none()
+        {
+            Style::default()
+        } else {
+            style_for("muted", no_color)
+        };
+        put_str(buf, y, name_x, &item.name, name_style, name_space);
+        draw_badge_segments(
             buf,
-            project_w - 1,
-            header_y + 1,
-            proj_cap as u16,
-            proj_rows.len(),
-            proj_offset,
+            y,
+            badge_x,
+            &badge_segs,
+            row_style,
+            active_sel,
             no_color,
+        );
+        push_mouse_region(
+            &mut app.mouse_regions,
+            1,
+            y,
+            proj_inner,
+            1,
+            width,
+            height,
+            MouseAction::SelectProject(item.key.clone()),
         );
     }
+    draw_scrollbar(
+        buf,
+        project_w - 1,
+        body_y + 1,
+        proj_cap as u16,
+        proj_rows.len(),
+        app.project_scroll,
+        no_color,
+    );
+}
 
-    let records = app.filtered_records();
-    let selected_index = app.index_in(&records);
+#[allow(clippy::too_many_arguments)]
+fn draw_sessions_pane(
+    buf: &mut Buffer,
+    app: &mut DashboardApp,
+    records: &[Value],
+    selected_index: usize,
+    list_x: u16,
+    list_y: u16,
+    list_w: u16,
+    list_h: u16,
+    width: u16,
+    height: u16,
+    no_color: bool,
+) {
+    let lang = app.lang;
+    let now = utc_now();
+    let now_str = format_time(now);
+
     enum DisplayRow {
         Header(String),
-        Record(Value, usize),
+        Record(usize),
     }
     let mut display_rows = Vec::new();
     let mut selected_row = 0usize;
     if app.history_view {
-        let now = utc_now();
         let mut current_day: Option<String> = None;
         for (idx, rec) in records.iter().enumerate() {
             let (day, _) = local_day_and_time_for(str_v(rec, "finished_at"), now, lang);
@@ -1402,84 +1928,143 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
             if idx == selected_index {
                 selected_row = display_rows.len();
             }
-            display_rows.push(DisplayRow::Record(rec.clone(), idx));
+            display_rows.push(DisplayRow::Record(idx));
         }
     } else {
         selected_row = selected_index;
-        for (idx, rec) in records.iter().enumerate() {
-            display_rows.push(DisplayRow::Record(rec.clone(), idx));
+        for idx in 0..records.len() {
+            display_rows.push(DisplayRow::Record(idx));
         }
     }
-
-    let (list_w, list_h, detail_x, detail_y, detail_w, detail_h) = if app.global_mode {
-        let lw = width.saturating_sub(list_x);
-        let max_lh = body_h.saturating_sub(4).max(4);
-        let desired = if app.history_view {
-            ((display_rows.len() as u16 + 2).min(body_h / 2)).max(5)
-        } else {
-            ((display_rows.len() as u16 + 2).min((body_h * 45 / 100).max(4))).max(4)
-        };
-        let lh = max_lh.min(desired);
-        (lw, lh, list_x, header_y + lh, lw, body_h.saturating_sub(lh))
-    } else if width >= 110 {
-        let lw = (width * 2 / 5).min(52);
-        (
-            lw,
-            body_h,
-            lw + 1,
-            header_y,
-            width.saturating_sub(lw + 1),
-            body_h,
-        )
-    } else {
-        let lw = width;
-        let lh = (body_h / 2)
-            .max(4)
-            .min((display_rows.len() as u16 + 2).max(4));
-        (lw, lh, 0, header_y + lh, lw, body_h.saturating_sub(lh))
-    };
 
     let list_title = i18n::pane_sessions_title(
         app.global_mode,
         app.selected_project_summary().map(|p| p.name.as_str()),
         lang,
     );
-    let list_hint = i18n::pane_sessions_hint(app.history_view, lang);
     draw_frame_box(
         buf,
         list_x,
-        header_y,
+        list_y,
         list_w,
         list_h,
         &list_title,
         app.focus == PaneFocus::List,
         true,
-        list_hint,
+        "",
         no_color,
     );
-    push_region!(
+    push_mouse_region(
+        &mut app.mouse_regions,
         list_x,
-        header_y,
+        list_y,
         list_w,
         list_h,
+        width,
+        height,
         MouseAction::FocusPane(PaneFocus::List),
     );
-    push_region!(
-        detail_x,
-        detail_y,
-        detail_w,
-        detail_h,
-        MouseAction::FocusPane(PaneFocus::Detail),
-    );
 
-    let list_top = header_y + 1;
-    let capacity = (list_h.saturating_sub(2)).max(1) as usize;
-    let offset = (selected_row + 1).saturating_sub(capacity);
     let content_w = list_w.saturating_sub(2);
-    let show_proj_tag = app.global_mode && app.selected_project_key.is_none();
+    let filter_visible = app.filter_editing || !app.filter_text.is_empty();
+    let list_top = list_y + 1;
+    let (items_top, capacity) = if filter_visible && list_h >= 4 {
+        let total_unfiltered = if app.history_view {
+            app.history_records.len()
+        } else {
+            app.sessions.len()
+        };
+        let hint = i18n::filter_bar_hint(app.filter_editing, records.len(), total_unfiltered, lang);
+        let hint_w = text_width(&hint) as u16;
+        let query_prefix = if app.filter_editing {
+            format!(" / {}_", app.filter_text)
+        } else {
+            format!(" / {}", app.filter_text)
+        };
+        let query_style = if app.filter_editing {
+            style_for("title", no_color)
+        } else {
+            style_for("heading", no_color)
+        };
+        let query_max = if content_w > hint_w + 8 {
+            content_w.saturating_sub(hint_w + 2)
+        } else {
+            content_w
+        };
+        put_str(
+            buf,
+            list_top,
+            list_x + 1,
+            &query_prefix,
+            query_style,
+            query_max,
+        );
+        if content_w > hint_w + 8 {
+            put_str(
+                buf,
+                list_top,
+                list_x + 1 + content_w - hint_w - 1,
+                &hint,
+                style_for("muted", no_color),
+                hint_w,
+            );
+        }
+        (list_top + 1, (list_h.saturating_sub(3)).max(1) as usize)
+    } else {
+        (list_top, (list_h.saturating_sub(2)).max(1) as usize)
+    };
 
-    for (i, row_entry) in display_rows.iter().skip(offset).take(capacity).enumerate() {
-        let y = list_top + i as u16;
+    app.list_scroll = adjust_scroll(app.list_scroll, selected_row, display_rows.len(), capacity);
+    let show_proj_tag = app.global_mode && app.selected_project_key.is_none() && content_w >= 44;
+
+    // Precompute uniform column widths for crisp vertical scanning
+    let use_text_badge = content_w >= 54;
+    let status_col_w: u16 = if !use_text_badge {
+        1
+    } else if app.history_view {
+        match lang {
+            Lang::En => 12,
+            Lang::Zh => 8,
+        }
+    } else {
+        match lang {
+            Lang::En => 9,
+            Lang::Zh => 8,
+        }
+    };
+
+    let proj_col_w: u16 = if show_proj_tag && !records.is_empty() {
+        let max_proj = records
+            .iter()
+            .map(|r| text_width(str_v(r, "project")))
+            .max()
+            .unwrap_or(0);
+        if max_proj > 0 {
+            (max_proj.clamp(4, 14) + 3) as u16
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let spinner_tick = if app.motion && !app.history_view {
+        (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+            / 0.18) as usize
+    } else {
+        0
+    };
+
+    for (i, row_entry) in display_rows
+        .iter()
+        .skip(app.list_scroll)
+        .take(capacity)
+        .enumerate()
+    {
+        let y = items_top + i as u16;
         match row_entry {
             DisplayRow::Header(day) => {
                 put_str(
@@ -1491,12 +2076,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                     content_w.saturating_sub(1),
                 );
             }
-            DisplayRow::Record(rec, rec_idx) => {
-                push_region!(
+            DisplayRow::Record(rec_idx) => {
+                let rec = &records[*rec_idx];
+                push_mouse_region(
+                    &mut app.mouse_regions,
                     list_x + 1,
                     y,
                     content_w,
                     1,
+                    width,
+                    height,
                     MouseAction::SelectSession(*rec_idx),
                 );
                 let status = {
@@ -1527,7 +2116,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                     '⊘'
                 } else {
                     match status {
-                        "working" => '·',
+                        "working" => '●',
                         "blocked" | "abandoned" => '⊘',
                         "completed" => '✓',
                         "superseded" => '↻',
@@ -1535,17 +2124,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                     }
                 };
                 if status == "working" && !expired && !app.history_view && app.motion {
-                    let tick = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0)
-                        / 0.18) as usize;
-                    icon = SPINNER[tick % SPINNER.len()];
+                    icon = SPINNER[spinner_tick % SPINNER.len()];
                 }
-                let label = if !expired && status == "working" {
-                    icon.to_string()
-                } else {
+                let label = if use_text_badge {
                     format!("{icon} {}", i18n::status_badge_text(status, expired, lang))
+                } else {
+                    icon.to_string()
                 };
 
                 put_str(
@@ -1573,47 +2157,50 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                 } else {
                     style_for(status_color_key, no_color).patch(sel_style)
                 };
-                put_str(
-                    buf,
-                    y,
-                    list_x + 3,
-                    &label,
-                    status_style,
-                    content_w.saturating_sub(2),
-                );
+                put_str(buf, y, list_x + 3, &label, status_style, status_col_w);
 
-                let mut task_x = list_x + 4 + text_width(&label) as u16;
-                let mut available = (list_x + list_w).saturating_sub(task_x + 1) as usize;
+                let mut task_x = list_x + 3 + status_col_w + 1;
+                let row_right = list_x + list_w - 2; // 1 space right margin before border
 
-                let proj_name = str_v(rec, "project");
-                if show_proj_tag && !proj_name.is_empty() && available > 8 {
-                    let ptag = format!("[{}] ", ellipsis(proj_name, (available / 3).max(4)));
-                    let ptag_w = text_width(&ptag);
-                    let pstyle = if active_sel {
-                        sel_style
-                    } else {
-                        style_for("heading", no_color).patch(sel_style)
-                    };
-                    put_str(buf, y, task_x, &ptag, pstyle, ptag_w as u16);
-                    task_x += ptag_w as u16;
-                    available = available.saturating_sub(ptag_w);
+                if proj_col_w > 0 && task_x + proj_col_w < row_right {
+                    let proj_name = str_v(rec, "project");
+                    if !proj_name.is_empty() {
+                        let max_name = proj_col_w.saturating_sub(3) as usize;
+                        let ptag = format!("[{}]", ellipsis(proj_name, max_name));
+                        let pstyle = if active_sel {
+                            sel_style
+                        } else {
+                            style_for("heading", no_color).patch(sel_style)
+                        };
+                        put_str(buf, y, task_x, &ptag, pstyle, proj_col_w.saturating_sub(1));
+                    }
+                    task_x = task_x.saturating_add(proj_col_w);
                 }
 
-                let identity = if app.history_view {
-                    let (_, hh_mm) =
-                        local_day_and_time_for(str_v(rec, "finished_at"), utc_now(), lang);
+                let avail = row_right.saturating_sub(task_x) as usize;
+                let raw_meta = if app.history_view {
+                    let (_, hh_mm) = local_day_and_time_for(str_v(rec, "finished_at"), now, lang);
                     let dur = format_duration_for(
                         str_v(rec, "started_at"),
                         str_v(rec, "finished_at"),
                         true,
                         lang,
                     );
-                    let br = str_v(rec, "branch");
-                    let mut meta = format!(" · {hh_mm} · {dur}");
-                    if !br.is_empty() && br != "main" && br != "master" {
-                        meta.push_str(&format!(" · {br}"));
+                    let agent = {
+                        let a = str_v(rec, "agent");
+                        if a.is_empty() {
+                            i18n::unknown_agent(lang)
+                        } else {
+                            a
+                        }
+                    };
+                    if avail >= 52 {
+                        format!("{agent} · {dur:>4} · {hh_mm}")
+                    } else if avail >= 32 {
+                        format!("{dur} · {hh_mm}")
+                    } else {
+                        hh_mm
                     }
-                    ellipsis(&meta, available / 2)
                 } else {
                     let agent = {
                         let a = str_v(rec, "agent");
@@ -1627,27 +2214,50 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
                         let b = str_v(rec, "branch");
                         if b.is_empty() { "-" } else { b }
                     };
-                    ellipsis(&format!(" · {agent} · {br}"), available / 2)
+                    let elapsed =
+                        format_duration_for(str_v(rec, "started_at"), &now_str, true, lang);
+                    let wt_prefix = if rec.get("workspace").is_some() && !br.starts_with("coord/") {
+                        "wt:"
+                    } else {
+                        ""
+                    };
+                    if avail >= 52 {
+                        format!("{agent} · {wt_prefix}{br} · {elapsed}")
+                    } else if avail >= 32 {
+                        format!("{agent} · {elapsed}")
+                    } else {
+                        elapsed
+                    }
                 };
 
-                let id_w = text_width(&identity);
-                let task_space = available.saturating_sub(id_w);
-                let task_str = ellipsis(str_v(rec, "task"), task_space);
-                let task_drawn_w = text_width(&task_str);
-                put_str(buf, y, task_x, &task_str, sel_style, task_space as u16);
-                let id_style = if active_sel {
-                    sel_style
+                let max_meta_w = (avail * 45 / 100).max(5);
+                let meta = ellipsis(&raw_meta, max_meta_w);
+                let meta_w = text_width(&meta);
+                let gap = if meta_w > 0 && avail > meta_w + 2 {
+                    2
                 } else {
-                    style_for("muted", no_color)
+                    0
                 };
-                put_str(
-                    buf,
-                    y,
-                    task_x + task_drawn_w as u16,
-                    &identity,
-                    id_style,
-                    id_w as u16,
-                );
+                let task_space = avail.saturating_sub(meta_w + gap);
+                if task_space > 0 {
+                    put_str(
+                        buf,
+                        y,
+                        task_x,
+                        str_v(rec, "task"),
+                        sel_style,
+                        task_space as u16,
+                    );
+                }
+                if meta_w > 0 && avail >= meta_w {
+                    let meta_x = row_right.saturating_sub(meta_w as u16);
+                    let meta_style = if active_sel {
+                        sel_style
+                    } else {
+                        style_for("muted", no_color)
+                    };
+                    put_str(buf, y, meta_x, &meta, meta_style, meta_w as u16);
+                }
             }
         }
     }
@@ -1661,7 +2271,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         );
         put_str(
             buf,
-            list_top,
+            items_top,
             list_x + 1,
             empty,
             style_for("muted", no_color),
@@ -1671,53 +2281,69 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
     draw_scrollbar(
         buf,
         list_x + list_w - 1,
-        list_top,
+        items_top,
         capacity as u16,
         display_rows.len(),
-        offset,
+        app.list_scroll,
         no_color,
     );
+}
 
-    // Detail pane
+#[allow(clippy::too_many_arguments)]
+fn draw_details_pane(
+    buf: &mut Buffer,
+    app: &mut DashboardApp,
+    records: &[Value],
+    selected_index: usize,
+    detail_x: u16,
+    detail_y: u16,
+    detail_w: u16,
+    detail_h: u16,
+    width: u16,
+    height: u16,
+    no_color: bool,
+) {
+    let lang = app.lang;
     let det_inner_x = detail_x + 2;
     let det_inner_top = detail_y + 1;
     let det_inner_w = detail_w.saturating_sub(4) as usize;
     let det_inner_h = detail_h.saturating_sub(2) as usize;
     let mut detail_total = 0usize;
 
-    if !records.is_empty() && det_inner_w > 0 {
+    push_mouse_region(
+        &mut app.mouse_regions,
+        detail_x,
+        detail_y,
+        detail_w,
+        detail_h,
+        width,
+        height,
+        MouseAction::FocusPane(PaneFocus::Detail),
+    );
+
+    if !records.is_empty() && det_inner_w > 0 && det_inner_h > 0 {
         let rec = &records[selected_index];
         let residual = app.residual_for_record(rec).cloned();
-        let raw_lines =
-            build_detail_lines_for(rec, &app.sessions, residual.as_ref(), app.global_mode, lang);
-        let mut wrapped: Vec<StyledLine> = Vec::new();
-        for item in raw_lines {
-            for part in wrap_lines(&item.text, det_inner_w) {
-                wrapped.push(StyledLine::styled(part, item.style));
-            }
-        }
+        let doc =
+            build_detail_document_for(rec, &app.sessions, residual.as_ref(), app.global_mode, lang);
+        let wrapped = wrap_detail_document(&doc, det_inner_w);
         detail_total = wrapped.len();
         app.detail_offset = app
             .detail_offset
             .min(wrapped.len().saturating_sub(det_inner_h));
-        for (row_idx, line) in wrapped
+        for (row_idx, spans) in wrapped
             .iter()
             .skip(app.detail_offset)
             .take(det_inner_h)
             .enumerate()
         {
-            let st = if line.style.is_empty() {
-                Style::default()
-            } else {
-                style_for(line.style, no_color)
-            };
-            put_str(
+            put_spans(
                 buf,
                 det_inner_top + row_idx as u16,
                 det_inner_x,
-                &line.text,
-                st,
+                spans,
                 det_inner_w as u16,
+                no_color,
             );
         }
     } else if det_inner_h > 0 && det_inner_w > 0 {
@@ -1732,7 +2358,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         );
     }
 
-    let detail_hint = i18n::pane_details_hint(app.terminal_available, lang);
     draw_frame_box(
         buf,
         detail_x,
@@ -1742,7 +2367,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         i18n::pane_details_title(lang),
         app.focus == PaneFocus::Detail,
         true,
-        detail_hint,
+        "",
         no_color,
     );
     draw_scrollbar(
@@ -1754,8 +2379,149 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
         app.detail_offset,
         no_color,
     );
+}
 
-    if app.help_open {
+pub fn draw(frame: &mut Frame<'_>, app: &mut DashboardApp) {
+    let area = frame.area();
+    let width = area.width;
+    let height = area.height;
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let lang = app.lang;
+    let buf = frame.buffer_mut();
+    app.mouse_regions.clear();
+
+    if height < 12 || width < 40 {
+        put_str(
+            buf,
+            0,
+            0,
+            i18n::min_size_title(lang),
+            Style::default(),
+            width,
+        );
+        put_str(
+            buf,
+            2,
+            0,
+            i18n::min_size_hint(lang),
+            style_for("muted", no_color),
+            width,
+        );
+        return;
+    }
+
+    draw_header(buf, app, width, height, no_color);
+
+    let show_sidebar = app.global_mode && width >= SIDEBAR_MIN_WIDTH && !app.sidebar_collapsed;
+    let show_narrow_strip = app.global_mode && width < SIDEBAR_MIN_WIDTH;
+    app.last_sidebar_visible = show_sidebar;
+    if !show_sidebar && app.focus == PaneFocus::Projects {
+        app.focus = PaneFocus::List;
+    }
+
+    let mut body_y: u16 = 1;
+    if show_narrow_strip {
+        draw_narrow_projects_strip(buf, app, body_y, width, height, no_color);
+        body_y += 1;
+    }
+
+    let footer_y = height - 1;
+    let body_h = footer_y.saturating_sub(body_y);
+
+    let (project_w, list_x, list_w, list_h, detail_x, detail_y, detail_w, detail_h) =
+        if show_sidebar && width >= THREE_COL_MIN_WIDTH {
+            let pw = (width / 6).clamp(24, 30);
+            let lx = pw + 1;
+            let rem = width.saturating_sub(lx);
+            let lw = (rem.saturating_sub(1) * 48 / 100).clamp(52, 76);
+            let dx = lx + lw + 1;
+            let dw = width.saturating_sub(dx);
+            (pw, lx, lw, body_h, dx, body_y, dw, body_h)
+        } else if show_sidebar {
+            let pw = (width / 5).clamp(24, 32);
+            let lx = pw + 1;
+            let lw = width.saturating_sub(lx);
+            let desired = (body_h * 38 / 100).max(4);
+            let max_lh = body_h.saturating_sub(4).max(3);
+            let lh = desired.min(max_lh);
+            (
+                pw,
+                lx,
+                lw,
+                lh,
+                lx,
+                body_y + lh,
+                lw,
+                body_h.saturating_sub(lh),
+            )
+        } else if width >= SINGLE_TWO_COL_MIN_WIDTH {
+            let lw = (width.saturating_sub(1) * 45 / 100).clamp(46, 66);
+            let dx = lw + 1;
+            let dw = width.saturating_sub(dx);
+            (0, 0, lw, body_h, dx, body_y, dw, body_h)
+        } else {
+            let desired = (body_h * 38 / 100).max(4);
+            let max_lh = body_h.saturating_sub(4).max(3);
+            let lh = desired.min(max_lh);
+            (
+                0,
+                0,
+                width,
+                lh,
+                0,
+                body_y + lh,
+                width,
+                body_h.saturating_sub(lh),
+            )
+        };
+
+    if show_sidebar {
+        draw_sidebar(buf, app, body_y, project_w, body_h, width, height, no_color);
+    }
+
+    let records = app.filtered_records();
+    let selected_index = app.index_in(&records);
+
+    draw_sessions_pane(
+        buf,
+        app,
+        &records,
+        selected_index,
+        list_x,
+        body_y,
+        list_w,
+        list_h,
+        width,
+        height,
+        no_color,
+    );
+
+    draw_details_pane(
+        buf,
+        app,
+        &records,
+        selected_index,
+        detail_x,
+        detail_y,
+        detail_w,
+        detail_h,
+        width,
+        height,
+        no_color,
+    );
+
+    draw_footer(buf, app, footer_y, width, height, show_sidebar, no_color);
+
+    // Render active modal over dimmed backdrop (consistent across all 5 overlays)
+    if let Some(target) = app.stop_target.clone() {
+        draw_stop_modal(buf, app, &target, no_color);
+    } else if app.project_picker_open {
+        draw_picker_modal(buf, app, no_color);
+    } else if app.worktrees_open {
+        draw_worktrees_modal(buf, app, no_color);
+    } else if app.corrupt_open {
+        draw_corrupt_modal(buf, app, no_color);
+    } else if app.help_open {
         draw_help_overlay(buf, app, no_color);
     }
 }
