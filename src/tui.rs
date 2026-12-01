@@ -5,9 +5,6 @@ pub mod view;
 
 use crate::error::{CoordinationError, Result};
 use crate::i18n::{LangSetting, resolve_dashboard_lang};
-use crate::osc7577::{
-    OSC7577_TOKEN_ENV, ProgramResumeSender, format_osc7577_clear, format_osc7577_resume,
-};
 use crate::path_util::canonicalize_clean;
 use crate::registry::{load_config, load_preferences, preferences_path};
 use crate::store::StateStore;
@@ -23,7 +20,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 struct TerminalGuard;
 
@@ -111,31 +108,16 @@ pub(crate) fn run_dashboard(
         None => None,
     };
 
-    let osc7577_sender = std::env::var(OSC7577_TOKEN_ENV)
-        .ok()
-        .filter(|t| !t.is_empty())
-        .map(|token| ProgramResumeSender {
-            token,
-            pid: std::process::id(),
-            time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-        });
-
     let _guard = TerminalGuard::enter().map_err(|e| {
         CoordinationError::new(format!("cannot initialize terminal dashboard: {e}"))
     })?;
 
-    if let Some(ref sender) = osc7577_sender {
-        let cwd = std::env::current_dir().ok().map(|p| {
-            canonicalize_clean(&p)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned()
-        });
-        if let Some(seq) = format_osc7577_resume(resume_argv, cwd.as_deref(), sender) {
-            write_escape_sequence(&seq);
-        }
+    let mut reporter = ratresume::Reporter::from_env().ok().flatten();
+    if let Some(reporter) = &mut reporter {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|path| canonicalize_clean(&path).unwrap_or(path));
+        let _ = reporter.report_to(&mut io::stdout().lock(), resume_argv, cwd.as_deref());
     }
 
     let backend = CrosstermBackend::new(io::stdout());
@@ -197,10 +179,8 @@ pub(crate) fn run_dashboard(
         }
     }
 
-    if let Some(ref sender) = osc7577_sender
-        && let Some(seq) = format_osc7577_clear(sender)
-    {
-        write_escape_sequence(&seq);
+    if let Some(reporter) = &mut reporter {
+        let _ = reporter.clear_to(&mut io::stdout().lock());
     }
 
     Ok(())

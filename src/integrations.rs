@@ -487,7 +487,7 @@ pub(crate) fn open_in_terminal(
 
     let output = Command::new(&executable)
         .args(&launch_args)
-        .env_remove(crate::osc7577::OSC7577_TOKEN_ENV)
+        .env_remove(ratresume::TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -512,7 +512,7 @@ pub(crate) fn open_in_terminal(
 fn try_run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = Command::new(program)
         .args(args)
-        .env_remove(crate::osc7577::OSC7577_TOKEN_ENV)
+        .env_remove(ratresume::TOKEN_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -60,7 +60,7 @@ fn clean_git_command() -> Result<Command> {
     for var in local_vars {
         cmd.env_remove(var);
     }
-    cmd.env_remove(crate::osc7577::OSC7577_TOKEN_ENV);
+    cmd.env_remove(ratresume::TOKEN_ENV);
     Ok(cmd)
 }
 

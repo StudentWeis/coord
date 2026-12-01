@@ -18,8 +18,6 @@ pub mod i18n;
 pub mod integrations;
 /// Core coordination data models, identifiers, and scopes.
 pub mod model;
-/// OSC 7577 terminal program-resume sequence formatting.
-pub mod osc7577;
 /// Cross-platform path normalization and display helpers.
 pub mod path_util;
 /// Global project discovery, preferences persistence, and worktree summaries.
