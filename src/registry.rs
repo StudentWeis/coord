@@ -112,7 +112,7 @@ pub struct ResidualWorktree {
     pub result: String,
     /// Archive finish timestamp, if available.
     pub finished_at: String,
-    /// Recorded integration merge commit OID, if available.
+    /// Recorded integration commit OID, if available.
     pub integrated_commit: Option<String>,
     /// Integration target repository worktree path.
     pub target_worktree: String,

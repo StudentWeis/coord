@@ -24,7 +24,11 @@ coord wait --id ID --integration --timeout-minutes 480 --json
 
 `wait --integration` renews the lease until the target worktree is both clean and free of active writers; it does not run integration itself. Once it returns `0`, re-run `coord finish --id ID --result completed --summary "..." --json`. If dirty files in the target belong to the user or unregistered edits, do not commit, stash, or clean them on the user's behalf—report the blocker if human action is needed.
 
-When `finish` fails with `merge-conflict`, conflict detection happened purely in the Git object store (`git merge-tree --write-tree`), leaving both worktrees and indexes clean. Fetch/merge or rebase against the target branch's latest commit inside your own managed worktree (expanding `--add-scope` first if conflict resolution requires touching additional paths), re-run project checks, commit, and retry `finish`.
+On `integration-not-fast-forward`, the session remains active; neither branch has changed. Do not wait for the branches to converge. In the clean managed worktree on the recorded task branch:
+
+1. Rebase onto the inspected target tip: `git rebase --no-update-refs <target_commit>` (use the OID in `error.details.target_commit`). Do not rebase the target or update other local branches.
+2. If Git stops for conflicts, expand the lease before editing additional paths. Resolve and stage only the affected files and run `git rebase --continue`; use `git rebase --abort` to restore the task branch instead. Ask for a decision if the intended result is unclear.
+3. Review the rebased diff against the held scopes and rerun the project checks, even for a conflict-free rebase. Only then retry `coord finish`. If the target advanced again, prepare and verify against the new tip.
 
 ## Pauses and Interruptions
 

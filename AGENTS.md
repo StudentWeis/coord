@@ -4,7 +4,7 @@ Cross-platform advisory coordination ledger, managed Git worktree integrator, an
 
 ## Entry Points
 
-- Toolchain & dependencies: Rust `>= 1.100` (pinned to `1.100.0` via `rust-toolchain.toml`), Git `>= 2.38` (requires `git merge-tree --write-tree`). Dependencies are pinned in `Cargo.lock`.
+- Toolchain & dependencies: Rust `>= 1.100` (pinned to `1.100.0` via `rust-toolchain.toml`), Git `>= 2.38`. Dependencies are pinned in `Cargo.lock`.
 - Source & tests: implementation in `src/`, embedded agent skill in `skills/coord/`, integration and TUI snapshot tests in `tests/`.
 - Local verification: read-only checks via `make check`, formatting via `make fmt`, test suite via `make test`.
 - Documentation: user overview in `README.md`, agent coordination protocol in `skills/coord/SKILL.md` and `skills/coord/references/`.
@@ -22,4 +22,4 @@ Cross-platform advisory coordination ledger, managed Git worktree integrator, an
 
 - **Ledger compatibility**: `.agent-coordination/` uses Schema v1 (`active/`, `history/YYYY-MM-DD/`, `corrupt/`, `coordination.lock`). Read-only commands (`list`, `history`, `worktrees list`, `worktrees prune --dry-run`, `projects list`, `dashboard`) must never initialize `.agent-coordination/`, acquire write locks, or mutate files.
 - **Cross-platform paths & locks**: normalize host filesystem paths with `dunce` so Windows never leaks `\\?\` verbatim prefixes into Git commands or ledger JSON; Repository scopes (`write_scopes`, `held_scopes`) are always `/` separated relative POSIX prefixes. Always lock `coordination.lock` / `registry.lock` rather than target JSON files, and update JSON atomically via temp file + sync + rename.
-- **Git safety**: invoke host `git` directly after stripping repository-local `GIT_*` variables (`git rev-parse --local-env-vars`). Never run destructive Git commands (`reset --hard`, `clean`, `checkout -f`, forced `worktree remove --force`, or `branch -D`), and perform merge checks in the Git object store (`merge-tree --write-tree`) before touching any target worktree.
+- **Git safety**: invoke host `git` directly after stripping repository-local `GIT_*` variables (`git rev-parse --local-env-vars`). Never run destructive Git commands (`reset --hard`, `clean`, `checkout -f`, forced `worktree remove --force`, or `branch -D`), and advance the target only by fast-forward. The CLI does not rebase task commits.
