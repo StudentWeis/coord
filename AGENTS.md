@@ -16,7 +16,7 @@ Cross-platform advisory coordination ledger, managed Git worktree integrator, an
 - Keep checks and formatting separate. Review diffs after running `make fmt`; never auto-stage files.
 - Update `Cargo.toml` and `Cargo.lock` together when changing dependencies; keep all dependencies pure Rust so cross-platform builds do not require system C libraries.
 - Run `make check` and `make test` before delivery, and report verified behavior alongside any environment limits.
-- Follow [contribution-flow](.agents/skills/contribution-flow/SKILL.md) for branches, commits, PRs, pre-merge squash-rebase, and merge authorization.
+- Follow [contribution-flow](.agents/skills/contribution-flow/SKILL.md) for branches, changelog updates, commits, PRs, pre-merge squash-rebase, and merge authorization.
 
 ## Project Boundaries
 

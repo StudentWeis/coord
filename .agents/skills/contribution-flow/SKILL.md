@@ -1,6 +1,6 @@
 ---
 name: contribution-flow
-description: Repository contribution workflow for coord changes intended for commit. Covers Issue handling, branch setup, verification gates, commit and PR conventions, pre-merge squash-rebase, CI checks, rebase merge authorization, and local cleanup.
+description: Repository contribution workflow for coord changes intended for commit. Covers Issue handling, branch setup, changelog updates, verification gates, commit and PR conventions, pre-merge squash-rebase, CI checks, rebase merge authorization, and local cleanup.
 ---
 
 # Contribution flow
@@ -19,6 +19,7 @@ Maintain these repository-specific settings to match the project configuration; 
 - **Required CI checks**: `Check & Test (ubuntu-latest)`, `Check & Test (macos-latest)`, and `Check & Test (windows-latest)` in `.github/workflows/ci.yml`
 - **Merge strategy**: Rebase merge after rebasing onto `origin/main` and squashing branch commits locally (`gh pr merge "<pr>" --rebase --match-head-commit "<head-sha>"`)
 - **Commit convention**: Use the rules below; no Conventional Commits `type:` prefixes
+- **Changelog**: `CHANGELOG.md` (user-facing surfaces: CLI commands, flags, JSON output schemas, exit codes, ledger and registry compatibility, worktree integration behavior, TUI dashboard interactions, and embedded `skills/coord/` contracts)
 
 ## Commit and PR conventions
 
@@ -34,6 +35,14 @@ Apply these rules to final branch commits and PR titles (because merges use `--r
 - **Trailers**: Never add `Signed-off-by` or fabricate `Co-authored-by` emails. Only add `Assisted-by: <agent> <version> (<provider>/<model>)` when the repository explicitly requires AI attribution, using real runtime metadata rather than model-invented values; omit it by default.
 - **Branch naming**: Use a short, descriptive lowercase `kebab-case` slug without a Conventional Commits prefix (prefix with `<issue>-` when linked to an Issue, such as `42-preserve-scopes-on-update`).
 - **Body files**: Allocate a separate `mktemp` file for each Issue or PR body, carry its absolute path across shells, delete only that file after successful creation, and retain it on failure for retry.
+
+## Changelog
+
+- **Same-PR update against latest tag**: Update `CHANGELOG.md` in the same pull request for significant user-visible changes by comparing the final behavior with the latest release tag rather than recording the sequence of commits that produced it.
+- **Verify shipped behavior first**: Before adding a breaking-change or bug-fix entry, verify from the latest release tag that the previous or faulty behavior shipped. If the affected surface or behavior is itself unreleased, describe only its final contract in the relevant feature entry and omit the development-only correction.
+- **Include and exclude**: Include upgrade and configuration or ledger migrations, changes to coord's user-facing surfaces (CLI commands, flags, JSON output schemas, exit codes, ledger and registry compatibility, worktree integration behavior, TUI dashboard interactions, and embedded `skills/coord/` contracts), new capabilities, correctness fixes, and meaningful performance improvements. Exclude tests, internal refactors, documentation, CI, tooling, and dependency maintenance unless they change user-observable behavior or resolve security advisories.
+- **Structure and category order**: Keep the permanent `## Unreleased` section at the top. Group entries under `### Breaking changes`, `### Notable changes`, `### New features`, `### Improvements`, `### Performance improvements`, and `### Bug fixes` in that order, adding only categories that contain entries.
+- **Phrasing and omissions**: Write one concise bullet per coherent user-observable outcome using consistent phrasing (`Remove ...`, `Disable ...`, or `<Surface> now ...` for breaking changes; `Add ...` for new features; imperative verbs for improvements; `Speed up ...` or `Reduce ...` for performance improvements; `<Surface> now ...` or `<Surface> no longer ...` for bug fixes). Give required migration steps for breaking changes, and omit pull request numbers, issue numbers, internal file paths or links, discarded intermediate contracts, and internal implementation mechanics.
 
 ## 1. Issue (when applicable)
 
@@ -56,7 +65,7 @@ git checkout main && git pull --ff-only &&
 
 ## 3. Implement and run the gate
 
-Follow `AGENTS.md` and run the local verification gate:
+Follow `AGENTS.md`, update `CHANGELOG.md` under `## Unreleased` per the Changelog rules for user-visible changes, and run the local verification gate:
 
 ```sh
 make check
