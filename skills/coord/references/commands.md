@@ -2,7 +2,7 @@
 
 ## Environment & Invocation
 
-Supported on **macOS**, **Linux**, and **Windows** (`x86_64` / `aarch64`), requiring **Git >= 2.38** (for `git merge-tree --write-tree`).
+Supported on **macOS**, **Linux**, and **Windows** (`x86_64` / `aarch64`), requiring **Git >= 2.38**.
 
 Global options `--repo <PATH>` and `--state-dir <PATH>` precede the subcommand. Every subcommand except interactive `dashboard` and `completions` supports `--json`. Do not rely on shell aliases.
 
@@ -44,6 +44,6 @@ With `--json`, successful commands write pretty-printed, key-sorted JSON to stdo
 | `integration-source-dirty` | Managed source worktree has uncommitted or untracked files | [Blocked Integration](recovery.md#blocked-integration) |
 | `integration-target-dirty` | Integration target worktree has uncommitted or untracked files | [Blocked Integration](recovery.md#blocked-integration) |
 | `integration-target-busy` | Integration target worktree has active writer sessions | [Blocked Integration](recovery.md#blocked-integration) |
-| `merge-conflict` | Source and target commits conflict in `git merge-tree` | [Blocked Integration](recovery.md#blocked-integration) |
+| `integration-not-fast-forward` | Source and target have diverged; neither branch was changed | [Blocked Integration](recovery.md#blocked-integration) |
 | `integration-snapshot-unknown` | Target already contains source commits without a recorded integration snapshot | [Pauses & Interruptions](recovery.md#pauses-and-interruptions) |
 | `git-error` / `coordination-error` | Git failure or coordination invariant violation; inspect `message` and `details` before retrying | [Waiting, Recovery & Worktree Reclamation](recovery.md) |

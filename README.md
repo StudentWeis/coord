@@ -12,13 +12,13 @@ When multiple AI coding agents (Claude Code, Codex, Pi, Antigravity, Qoder, or c
 ## Features
 
 - **Shared-worktree path-prefix leases**: Agents declare minimal repository-relative scopes (`--scope src/auth --scope tests/auth`). Overlapping writes in the same worktree block cleanly while non-overlapping paths proceed in parallel; partial grants (`held_scopes` vs `pending_scopes`) and live wait-cycle detection (`scope-wait-cycle`) prevent silent deadlocks.
-- **Managed worktrees & conflict-safe integration**: Pass `--worktree new` when tasks overlap or require an isolated test baseline. `coord finish --result completed` verifies scope boundaries, runs `git merge-tree --write-tree` in the Git object store without touching your working tree on conflict, records a crash-recoverable snapshot, and fast-forwards the target branch under the shared ledger lock; reclaim merged clean worktrees later via `coord worktrees prune`.
+- **Managed worktrees & conflict-safe integration**: Pass `--worktree new` when tasks overlap or require an isolated test baseline. `coord finish --result completed` verifies scope boundaries, records a crash-recoverable snapshot, and fast-forwards the target branch under the shared ledger lock; reclaim merged clean worktrees later via `coord worktrees prune`.
 - **Multi-project discovery & interactive TUI dashboard**: `coord dashboard` (`ratatui` + `crossterm`) aggregates active leases, archived history, corrupt ledger alerts, and residual worktrees across discovered repositories, with English/Chinese UI switching (`L`, `--lang`, `COORD_LANG`, or `language` in `config.toml`), version indicators in the header and `?` help view, one-key session resume command copy (`c`), OSC 7577 Program Resume reporting, and terminal multiplexer integration (`rex`, `tmux`, or custom `config.toml` openers).
 - **Zero runtime dependencies & bundled Agent Skill**: Single static-friendly Rust binary with `skills/coord` embedded at compile time (`coord skill install`).
 
 ## Requirements
 
-- **Git >= 2.38** (for object-store `git merge-tree --write-tree`)
+- **Git >= 2.38**
 - Operating systems: **macOS**, **Linux**, or **Windows** (`x86_64` and `aarch64`)
 
 ## Installation

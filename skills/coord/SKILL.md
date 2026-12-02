@@ -43,7 +43,7 @@ In a shared worktree, run checks and commit only as requested by the user—`coo
 coord finish --id ID --result completed --summary "Changes made and checks passed" --json
 ```
 
-Managed mode integrates automatically into the recorded target branch. Both source and target worktrees must be clean, on their expected branches, free of in-progress Git operations (`merge`, `rebase`, `cherry-pick`, `revert`), and the target worktree must have no other active sessions holding scopes—even non-overlapping ones—because integration advances `HEAD` and shifts the test baseline. Integration runs serially under the shared ledger lock, without pushing to remotes.
+Managed mode fast-forwards the recorded target branch without creating a merge commit. If `finish` returns `integration-not-fast-forward`, the session stays active. Follow [Blocked Integration](references/recovery.md#blocked-integration) to rebase in the managed worktree, rerun checks, and retry. Both source and target worktrees must be clean, on their expected branches, free of in-progress Git operations (`merge`, `rebase`, `cherry-pick`, `revert`), and the target worktree must have no other active sessions holding scopes—even non-overlapping ones—because integration advances `HEAD` and shifts the test baseline. Integration runs serially under the shared ledger lock, without pushing to remotes.
 
 Managed sessions archive as `completed` only after integration succeeds; integration alone does not prove combined post-merge verification. Follow [Post-Integration Verification](references/verification.md) to verify `record.workspace.integrated_commit`, reporting branch checks and integrated checks separately. Open a new session referencing the prior ID if follow-up fixes are needed.
 

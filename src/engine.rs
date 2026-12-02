@@ -572,7 +572,7 @@ fn resolve_integration_plan(
     tip: &str,
     target_tip: &str,
     existing_pending: Option<&PendingIntegration>,
-) -> Result<(String, Option<String>)> {
+) -> Result<(String, String)> {
     if let Some(pending) = existing_pending {
         if tip != pending.source_commit {
             return Err(CoordinationError::new(
@@ -608,7 +608,7 @@ fn resolve_integration_plan(
         }
         Ok((
             pending.target_base.clone(),
-            Some(pending.integrated_commit.clone()),
+            pending.integrated_commit.clone(),
         ))
     } else if is_ancestor(target, tip, target_tip)? {
         if tip != workspace.base_commit {
@@ -618,9 +618,26 @@ fn resolve_integration_plan(
                 None,
             ));
         }
-        Ok((target_tip.to_string(), Some(target_tip.to_string())))
+        Ok((target_tip.to_string(), target_tip.to_string()))
     } else {
-        Ok((target_tip.to_string(), None))
+        git_run(
+            target,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &workspace.base_commit,
+                target_tip,
+            ],
+            None,
+        )?;
+        if !is_ancestor(target, target_tip, tip)? {
+            return Err(CoordinationError::with_code(
+                "integration-not-fast-forward",
+                "target cannot fast-forward to the task commit; prepare and verify the task branch before retrying finish",
+                Some(json!({ "source_commit": tip, "target_commit": target_tip })),
+            ));
+        }
+        Ok((target_tip.to_string(), tip.to_string()))
     }
 }
 
@@ -662,53 +679,11 @@ fn verify_held_scope_changes(
     Ok(())
 }
 
-fn create_integration_commit(
-    target: &Path,
-    target_tip: &str,
-    tip: &str,
-    source_branch: &str,
-    task: &str,
-) -> Result<String> {
-    let tree_out = match git_run(
-        target,
-        &["merge-tree", "--write-tree", target_tip, tip],
-        None,
-    ) {
-        Ok(out) => out,
-        Err(err)
-            if err.code == "git-error"
-                && err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("returncode"))
-                    .and_then(Value::as_i64)
-                    == Some(1) =>
-        {
-            return Err(CoordinationError::with_code(
-                "merge-conflict",
-                err.message,
-                Some(json!({
-                    "source_commit": tip,
-                    "target_commit": target_tip,
-                })),
-            ));
-        }
-        Err(err) => return Err(err),
-    };
-    let tree = tree_out.lines().next().unwrap_or("").trim();
-    let message = format!("Integrate {source_branch}: {task}\n");
-    git_run(
-        target,
-        &["commit-tree", tree, "-p", target_tip, "-p", tip],
-        Some(&message),
-    )
-}
-
 fn verify_integration_preconditions(
     record: &ActiveRecord,
     workspace: &ManagedWorkspace,
     store: &StateStore,
-) -> Result<(PathBuf, PathBuf, String)> {
+) -> Result<(PathBuf, PathBuf)> {
     if workspace.phase == WorkspacePhase::Preparing {
         return Err(CoordinationError::with_code(
             "workspace-creation-incomplete",
@@ -742,7 +717,7 @@ fn verify_integration_preconditions(
             Some(json!(conflicts)),
         ));
     }
-    Ok((source, target, source_branch))
+    Ok((source, target))
 }
 
 fn fast_forward_integration_target(
@@ -786,8 +761,7 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
     let Some(workspace) = record.workspace.clone() else {
         return Ok(());
     };
-    let (source, target, source_branch) =
-        verify_integration_preconditions(record, &workspace, store)?;
+    let (source, target) = verify_integration_preconditions(record, &workspace, store)?;
 
     let tip = git_run(&source, &["rev-parse", "HEAD"], None)?;
     git_run(
@@ -818,7 +792,7 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
         _ => None,
     };
 
-    let (target_base, integrated) = resolve_integration_plan(
+    let (target_base, integrated_oid) = resolve_integration_plan(
         &target,
         &workspace,
         &tip,
@@ -826,21 +800,11 @@ fn integrate_workspace(record: &mut ActiveRecord, store: &StateStore) -> Result<
         existing_pending.as_ref(),
     )?;
 
-    let already_integrated = match &integrated {
-        Some(ic) => is_ancestor(&target, ic, &target_tip)?,
-        None => false,
-    };
+    let already_integrated = is_ancestor(&target, &integrated_oid, &target_tip)?;
 
     if !already_integrated {
         verify_held_scope_changes(&source, &target, &target_base, &tip, &record.held_scopes)?;
     }
-
-    let integrated_oid = match integrated {
-        Some(oid) => oid,
-        None => {
-            create_integration_commit(&target, &target_tip, &tip, &source_branch, &record.task)?
-        }
-    };
 
     if existing_pending.is_none() {
         if let Some(ref mut ws_mut) = record.workspace {

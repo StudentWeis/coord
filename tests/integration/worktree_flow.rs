@@ -77,7 +77,7 @@ impl RepoEnv {
 }
 
 #[test]
-fn managed_worktree_integrates_diverged_branches_and_reports_reclaimable() -> TestResult {
+fn finish_refuses_divergence_then_integrates_the_prepared_tip() -> TestResult {
     let env = RepoEnv::new()?;
 
     let started = env.ok_in(
@@ -104,7 +104,7 @@ fn managed_worktree_integrates_diverged_branches_and_reports_reclaimable() -> Te
     );
     assert!(wt_path.is_dir());
 
-    // Advance main independently so integration performs a real two-parent merge-tree!
+    // Advance main independently to create a cleanly rebasable divergence.
     fs::write(env.repo.join("README.md"), "main progress\n")?;
     RepoEnv::git(&env.repo, &["add", "README.md"])?;
     RepoEnv::git(&env.repo, &["commit", "-m", "main advance"])?;
@@ -117,19 +117,26 @@ fn managed_worktree_integrates_diverged_branches_and_reports_reclaimable() -> Te
     RepoEnv::git(&wt_path, &["add", "src/feature.rs"])?;
     RepoEnv::git(&wt_path, &["commit", "-m", "add feature"])?;
 
-    let finished = env.ok_in(
-        &wt_path,
-        &[
-            "finish",
-            "--id",
-            "wt-1",
-            "--result",
-            "completed",
-            "--summary",
-            "Implemented feature",
-            "--json",
-        ],
-    )?;
+    let finish = ["finish", "--id", "wt-1", "--result", "completed", "--json"];
+    let target_before = RepoEnv::git(&env.repo, &["rev-parse", "HEAD"])?;
+    let source_before = RepoEnv::git(&wt_path, &["rev-parse", "HEAD"])?;
+    let refused = env.err_in(&wt_path, &finish)?;
+    assert_eq!(refused["error"]["code"], "integration-not-fast-forward");
+    assert_eq!(
+        RepoEnv::git(&env.repo, &["rev-parse", "HEAD"])?,
+        target_before
+    );
+    assert_eq!(
+        RepoEnv::git(&wt_path, &["rev-parse", "HEAD"])?,
+        source_before
+    );
+    for tree in [&wt_path, &env.repo] {
+        assert_eq!(RepoEnv::git(tree, &["status", "--porcelain"])?, "");
+    }
+
+    RepoEnv::git(&wt_path, &["rebase", "main"])?;
+    let prepared = RepoEnv::git(&wt_path, &["rev-parse", "HEAD"])?;
+    let finished = env.ok_in(&wt_path, &finish)?;
     assert_eq!(finished["record"]["workspace"]["state"], "integrated");
     let integrated_commit = finished["record"]["workspace"]["integrated_commit"]
         .as_str()
@@ -137,22 +144,10 @@ fn managed_worktree_integrates_diverged_branches_and_reports_reclaimable() -> Te
         .to_string();
     let main_head = RepoEnv::git(&env.repo, &["rev-parse", "HEAD"])?;
     assert_eq!(main_head, integrated_commit);
+    assert_eq!(main_head, prepared);
     assert!(env.repo.join("src/feature.rs").is_file());
 
-    // Retrying finish with the exact same arguments is idempotent and returns the same snapshot.
-    let retry = env.ok_in(
-        &env.repo,
-        &[
-            "finish",
-            "--id",
-            "wt-1",
-            "--result",
-            "completed",
-            "--summary",
-            "Implemented feature",
-            "--json",
-        ],
-    )?;
+    let retry = env.ok_in(&env.repo, &finish)?;
     assert_eq!(
         retry["record"]["workspace"]["integrated_commit"],
         integrated_commit
@@ -174,8 +169,7 @@ fn managed_worktree_integrates_diverged_branches_and_reports_reclaimable() -> Te
 }
 
 #[test]
-fn rejects_out_of_scope_commits_and_detects_merge_conflicts_without_dirtying_target() -> TestResult
-{
+fn rejects_out_of_scope_commits() -> TestResult {
     let env = RepoEnv::new()?;
 
     // 1. Out-of-scope commit check
@@ -228,50 +222,6 @@ fn rejects_out_of_scope_commits_and_detects_merge_conflicts_without_dirtying_tar
         ],
     )?;
 
-    // 2. Object-store merge conflict check
-    let s_conf = env.ok_in(
-        &env.repo,
-        &[
-            "start",
-            "--session-id",
-            "wt-conflict",
-            "--task",
-            "Conflicting edit",
-            "--scope",
-            "src/lib.rs",
-            "--worktree",
-            "new",
-            "--json",
-        ],
-    )?;
-    let wt_conf = PathBuf::from(s_conf["record"]["worktree"].as_str().ok_or("wt_conf")?);
-    fs::write(wt_conf.join("src/lib.rs"), "pub fn base() -> i32 { 100 }\n")?;
-    RepoEnv::git(&wt_conf, &["add", "src/lib.rs"])?;
-    RepoEnv::git(&wt_conf, &["commit", "-m", "branch edit"])?;
-
-    // Conflicting commit on main
-    fs::write(
-        env.repo.join("src/lib.rs"),
-        "pub fn base() -> i32 { 999 }\n",
-    )?;
-    RepoEnv::git(&env.repo, &["add", "src/lib.rs"])?;
-    RepoEnv::git(&env.repo, &["commit", "-m", "main conflicting edit"])?;
-
-    let conflict_err = env.err_in(
-        &wt_conf,
-        &[
-            "finish",
-            "--id",
-            "wt-conflict",
-            "--result",
-            "completed",
-            "--json",
-        ],
-    )?;
-    assert_eq!(conflict_err["error"]["code"], "merge-conflict");
-    // Target worktree must remain completely clean with no MERGE_HEAD!
-    assert_eq!(RepoEnv::git(&env.repo, &["status", "--porcelain"])?, "");
-    assert!(!env.repo.join(".git/MERGE_HEAD").exists());
     Ok(())
 }
 
