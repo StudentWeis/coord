@@ -158,14 +158,48 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          PRERELEASE_FLAG=""
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
+          set -euo pipefail
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --target "${GITHUB_SHA}" ${PRERELEASE_FLAG} --generate-notes --title "${GITHUB_REF_NAME}"
+            RELEASE_ARGS=(
+              "${GITHUB_REF_NAME}"
+              dist/*
+              --verify-tag
+              --target "${GITHUB_SHA}"
+              --title "${GITHUB_REF_NAME}"
+            )
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            if [[ -f CHANGELOG.md ]] && python3 - "${GITHUB_REF_NAME#v}" "${NOTES_FILE}" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, out_path = sys.argv[1], Path(sys.argv[2])
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading = re.compile(
+              rf"^##\s+(?:\[v?{re.escape(version)}\](?:\([^)]*\))?|v?{re.escape(version)})(?:\s[^\n]*)?$",
+              re.MULTILINE,
+          )
+          match = heading.search(text)
+          if not match:
+              sys.exit(1)
+          rest = text[match.end():]
+          next_heading = re.search(r"^##\s+", rest, re.MULTILINE)
+          body = (rest[:next_heading.start()] if next_heading else rest).strip()
+          if not body:
+              sys.exit(1)
+          out_path.write_text(body + "\n", encoding="utf-8")
+          PY
+            then
+              RELEASE_ARGS+=(--notes-file "${NOTES_FILE}")
+            else
+              RELEASE_ARGS+=(--generate-notes)
+            fi
+            gh release create "${RELEASE_ARGS[@]}"
           fi
 
       - name: Create and upload signed Packslip bundle
