@@ -278,34 +278,28 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check deploy key
-        id: check_key
+      - name: Require Homebrew deploy key
         env:
           DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
-          if [[ -n "$DEPLOY_KEY" ]]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "HOMEBREW_TAP_DEPLOY_KEY is not configured; skipping Homebrew tap update."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
+          if [[ -z "$DEPLOY_KEY" ]]; then
+            echo "::error::Configure HOMEBREW_TAP_DEPLOY_KEY to publish the stable Homebrew formula."
+            exit 1
           fi
 
       - name: Download release checksums
-        if: steps.check_key.outputs.ready == 'true'
         uses: actions/download-artifact@v8
         with:
           name: release-checksums
           path: dist
 
       - uses: actions/checkout@v7
-        if: steps.check_key.outputs.ready == 'true'
         with:
           repository: StudentWeis/homebrew-tap
           path: homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
 
       - name: Generate and push Formula/coord.rb
-        if: steps.check_key.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail
