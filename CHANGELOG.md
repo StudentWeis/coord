@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Bug fixes
+
+- Stable releases now report a Homebrew publishing failure when the tap deploy key is missing.
+
 ## [0.3.1] - 2026-12-05
 
 ### Bug fixes
