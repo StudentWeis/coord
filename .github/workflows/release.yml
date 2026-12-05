@@ -310,6 +310,33 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          FORMULA="Formula/coord.rb"
+          update="$(python3 - "homebrew-tap/$FORMULA" "$VERSION" <<'PYVERSION'
+          import re
+          import sys
+          from pathlib import Path
+
+          formula, release = Path(sys.argv[1]), sys.argv[2]
+
+          def version(value):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
+                  raise SystemExit(f"Not a stable version: {value}")
+              return tuple(map(int, value.split(".")))
+
+          target = version(release)
+          if not formula.exists():
+              print("yes")
+          else:
+              versions = re.findall(r'^\s*version\s+"([^"]+)"\s*$', formula.read_text(), re.MULTILINE)
+              if len(versions) != 1:
+                  raise SystemExit("Cannot determine the version in the current coord formula")
+              print("no" if version(versions[0]) > target else "yes")
+          PYVERSION
+          )"
+          if [[ "$update" == "no" ]]; then
+            echo "The tap already has a newer coord version; skipping v$VERSION."
+            exit 0
+          fi
           sha_for() {
             local sha
             sha="$(awk -v f="coord-v${VERSION}-$1.tar.xz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
@@ -322,7 +349,7 @@ jobs:
           SHA_LIN_X64="$(sha_for x86_64-unknown-linux-gnu)"
 
           mkdir -p homebrew-tap/Formula
-          cat > homebrew-tap/Formula/coord.rb <<EOF
+          cat > "homebrew-tap/$FORMULA" <<EOF
           class Coord < Formula
             desc "Advisory coordination ledger, Git worktree integrator, and TUI dashboard for coding agents"
             homepage "https://github.com/StudentWeis/coord"
@@ -364,12 +391,12 @@ jobs:
           EOF
 
           cd homebrew-tap
-          ruby -c Formula/coord.rb
-          if git diff --quiet -- Formula/coord.rb; then
+          ruby -c "$FORMULA"
+          git add -- "$FORMULA"
+          if git diff --cached --quiet -- "$FORMULA"; then
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add Formula/coord.rb
           git commit -m "chore(formula): update coord to v${VERSION}"
           git push origin HEAD:main

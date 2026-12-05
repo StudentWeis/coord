@@ -33,7 +33,7 @@ mise use -g packslip:github.com/StudentWeis/coord@latest
 
 ### Homebrew
 
-Install from the self-hosted [Homebrew tap](https://github.com/StudentWeis/homebrew-tap):
+Install from the [Homebrew tap](https://github.com/StudentWeis/homebrew-tap) once `Formula/coord.rb` is available. Until then, use mise, Cargo, or the GitHub Release archives above.
 
 ```sh
 brew install studentweis/tap/coord
