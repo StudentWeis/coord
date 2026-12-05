@@ -222,35 +222,49 @@ jobs:
     needs: release
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Check crates.io token
-        id: check_token
-        env:
-          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          if [[ -n "$TOKEN" ]]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v7
-        if: steps.check_token.outputs.ready == 'true'
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Verify the stable release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF_TYPE" != tag ||
+                ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a stable v-prefixed tag pushed to GitHub." >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version="$(python3 -c 'import tomllib; package = tomllib.load(open("Cargo.toml", "rb"))["package"]; assert package["name"] == "agent-coord"; print(package["version"])')"
+          test "v$version" = "$GITHUB_REF_NAME"
+
+      - name: Check whether this commit is already published
+        id: registry
+        run: python3 scripts/check_crate_release.py "${GITHUB_REF_NAME#v}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned toolchain
-        if: steps.check_token.outputs.ready == 'true'
+        if: steps.registry.outputs.published == 'false'
         run: rustup show active-toolchain
 
+      - name: Authenticate to crates.io
+        if: steps.registry.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+
       - name: Publish agent-coord to crates.io
-        if: steps.check_token.outputs.ready == 'true'
+        if: steps.registry.outputs.published == 'false'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
 
   homebrew:
