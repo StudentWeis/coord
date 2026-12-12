@@ -1,7 +1,7 @@
 # coord
 
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
-[![Release](https://img.shields.io/github/v/release/StudentWeis/coord)](https://github.com/StudentWeis/coord/releases)
+[![Release](https://img.shields.io/github/v/release/weihyo/coord)](https://github.com/weihyo/coord/releases)
 [![Crates.io](https://img.shields.io/crates/v/agent-coord)](https://crates.io/crates/agent-coord)
 [![Language](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 
@@ -23,20 +23,20 @@ When multiple AI coding agents (Claude Code, Codex, Pi, Antigravity, Qoder, or c
 
 ## Installation
 
-Download pre-built binaries from [Releases](https://github.com/StudentWeis/coord/releases), or install via a package manager below.
+Download pre-built binaries from [Releases](https://github.com/weihyo/coord/releases), or install via a package manager below.
 
 ### mise (Packslip: binary + Agent Skill)
 
 ```sh
-mise use -g packslip:github.com/StudentWeis/coord@latest
+mise use -g packslip:github.com/weihyo/coord@latest
 ```
 
 ### Homebrew
 
-Install on macOS or Linux from the [Homebrew tap](https://github.com/StudentWeis/homebrew-tap).
+Install on macOS or Linux from the [Homebrew tap](https://github.com/weihyo/homebrew-tap).
 
 ```sh
-brew install studentweis/tap/coord
+brew install weihyo/tap/coord
 ```
 
 ### cargo-binstall / crates.io
@@ -60,7 +60,7 @@ coord skill install --project
 coord skill install --claude
 
 # Or via npx skills:
-npx skills add StudentWeis/coord --skill coord --global
+npx skills add weihyo/coord --skill coord --global
 ```
 
 ## Quick Start
